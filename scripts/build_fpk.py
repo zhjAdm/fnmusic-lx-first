@@ -120,6 +120,44 @@ def untar(path, dest):
         bundle.extractall(dest, members=members, filter="data")
 
 
+PYTHON_PRUNE_TOP = ("include", "share")
+PYTHON_PRUNE_STDLIB = (
+    "test",
+    "idlelib",
+    "tkinter",
+    "turtledemo",
+    "ensurepip",
+    "pydoc_data",
+    "lib2to3",
+)
+PYTHON_PRUNE_LIB_PREFIXES = ("tcl", "tk", "itcl", "tdbc", "thread", "pkgconfig")
+
+
+def prune_python_runtime(python_root):
+    """Strip build headers, GUI/test suites, static archives, and caches from bundled Python."""
+    python_root = Path(python_root)
+    for name in PYTHON_PRUNE_TOP:
+        shutil.rmtree(python_root / name, ignore_errors=True)
+    lib_dir = python_root / "lib"
+    if lib_dir.is_dir():
+        for child in list(lib_dir.iterdir()):
+            if child.is_dir() and child.name.startswith(PYTHON_PRUNE_LIB_PREFIXES):
+                shutil.rmtree(child, ignore_errors=True)
+            elif child.is_dir() and child.name.startswith("python3."):
+                for sub in PYTHON_PRUNE_STDLIB:
+                    shutil.rmtree(child / sub, ignore_errors=True)
+                for cfg in child.glob("config-*"):
+                    if cfg.is_dir():
+                        shutil.rmtree(cfg, ignore_errors=True)
+    for path in list(python_root.rglob("__pycache__")):
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+    for pattern in ("*.pyc", "*.pyo", "*.a"):
+        for path in list(python_root.rglob(pattern)):
+            if path.is_file() or path.is_symlink():
+                path.unlink(missing_ok=True)
+
+
 def install_runtimes(stage, arch, assets, cache):
     runtime = stage / "app/runtime"
     runtime.mkdir()
@@ -127,6 +165,7 @@ def install_runtimes(stage, arch, assets, cache):
         tmp = Path(folder)
         untar(verified_file(cache, assets["python"]), tmp / "python")
         shutil.move(str(tmp / "python/python"), runtime / "python")
+        prune_python_runtime(runtime / "python")
         untar(verified_file(cache, assets["node"]), tmp / "node")
         binary = next((tmp / "node").rglob("bin/node"))
         (runtime / "node/bin").mkdir(parents=True)
@@ -169,6 +208,9 @@ def install_wheels(stage, arch, wheels):
                 if not (site / name).resolve().is_relative_to(site.resolve()):
                     raise RuntimeError("Unsafe wheel entry")
             archive.extractall(site)
+    for path in list(site.rglob("__pycache__")):
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
     if not (site / "fastapi").is_dir():
         raise RuntimeError("Linux Python wheels are missing")
     for path in site.rglob("*.so"):

@@ -52,3 +52,33 @@ def test_future_version_renders_manifest_and_desktop_without_rewriting_sources(t
         assert entry['url'].endswith('?v=9.8.7')
         assert (stage / 'app/code/fnmusic/static/index.html').read_bytes() == (
             builder.ROOT / 'fnmusic/static/index.html').read_bytes()
+
+
+def test_prune_python_runtime_removes_unused_files_and_keeps_core(tmp_path):
+    from scripts.build_fpk import prune_python_runtime
+
+    py = tmp_path / "python"
+    keep = [
+        py / "bin/python3",
+        py / "lib/python3.13/json/__init__.py",
+        py / "lib/libpython3.13.so.1.0",
+    ]
+    drop = [
+        py / "include/python3.13/Python.h",
+        py / "share/man/man1/python3.1",
+        py / "lib/libpython3.13.a",
+        py / "lib/tcl8.6/init.tcl",
+        py / "lib/python3.13/test/test_os.py",
+        py / "lib/python3.13/idlelib/idle.py",
+        py / "lib/python3.13/tkinter/__init__.py",
+        py / "lib/python3.13/ensurepip/__init__.py",
+        py / "lib/python3.13/json/__pycache__/x.pyc",
+    ]
+    for p in keep + drop:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+    prune_python_runtime(py)
+    for p in keep:
+        assert p.exists()
+    for p in drop:
+        assert not p.exists()

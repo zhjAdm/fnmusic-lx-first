@@ -126,7 +126,7 @@ def poll(call, route, key, task, *, seconds, sleep, submitted=False):
                 if submitted:
                     raise OutcomeUnknown('task_unobserved', error.code) from error
                 raise
-            sleep(2)
+            sleep(0.5)
             continue
         failures = 0
         phase = result.get('status')
@@ -138,7 +138,7 @@ def poll(call, route, key, task, *, seconds, sleep, submitted=False):
             raise OutcomeUnknown('task_unobserved')
         if phase != 1:
             raise UpgradeError('task_failed', phase)
-        sleep(2)
+        sleep(0.5)
     raise OutcomeUnknown('task_timeout') if submitted else UpgradeError('staging_timeout')
 
 

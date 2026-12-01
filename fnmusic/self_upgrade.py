@@ -127,6 +127,9 @@ class SelfUpgrade:
             private = job / 'package.fpk'
             if private.is_file() and not private.is_symlink():
                 private.unlink(missing_ok=True)
+            staged_python = job / 'python'
+            if staged_python.is_dir() and not staged_python.is_symlink():
+                shutil.rmtree(staged_python, ignore_errors=True)
             atomic_text(marker, 'done\n')
             return True
         except (OSError, ValueError, KeyError, TypeError):
@@ -204,11 +207,41 @@ class SelfUpgrade:
         return self.job
 
     def snapshot_runtime(self):
-        source = self.install_root / 'runtime/python'
-        for path in source.rglob('*'):
-            if path.is_symlink() and not path.resolve().is_relative_to(source.resolve()):
-                raise ValueError('升级运行环境包含外部链接，请使用应用中心手动升级')
-        shutil.copytree(source, self.job / 'python', symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
+        source = (self.install_root / 'runtime/python').resolve()
+        dest = self.job / 'python'
+        skip_dirs = {
+            '__pycache__', 'include', 'share', 'test', 'idlelib', 'tkinter',
+            'turtledemo', 'ensurepip', 'pydoc_data', 'lib2to3', 'pkgconfig',
+        }
+        skip_prefixes = ('tcl', 'tk', 'itcl', 'tdbc', 'thread', 'config-')
+        for root, dirs, files in os.walk(source, followlinks=False):
+            root_path = Path(root)
+            rel = root_path.relative_to(source)
+            target_dir = dest / rel
+            target_dir.mkdir(parents=True, exist_ok=True)
+            kept = []
+            for d in dirs:
+                if d in skip_dirs or d.startswith(skip_prefixes):
+                    continue
+                child = root_path / d
+                if child.is_symlink():
+                    if not child.resolve().is_relative_to(source):
+                        raise ValueError('升级运行环境包含外部链接，请使用应用中心手动升级')
+                    os.symlink(os.readlink(child), target_dir / d)
+                else:
+                    kept.append(d)
+            dirs[:] = kept
+            for name in files:
+                if name.endswith(('.pyc', '.pyo', '.a')):
+                    continue
+                src_file = root_path / name
+                dst_file = target_dir / name
+                if src_file.is_symlink():
+                    if not src_file.resolve().is_relative_to(source):
+                        raise ValueError('升级运行环境包含外部链接，请使用应用中心手动升级')
+                    os.symlink(os.readlink(src_file), dst_file)
+                else:
+                    shutil.copy2(src_file, dst_file)
         atomic_text(self.job / 'worker.py', Path(__file__).with_name('upgrade_worker.py').read_text())
 
     def validate_package(self, path):

@@ -123,15 +123,15 @@ def render_units(root, state):
     shared = f"{MARKER}\n[Unit]\nAfter=network.target\n\n[Service]\nType=simple\nWorkingDirectory={working_directory}\nEnvironment={quote('PYTHONPATH=' + str(root / 'site') + ':' + str(code))}\nEnvironment={quote('PATH=' + str(root / 'runtime/node/bin') + ':' + str(root / 'runtime/python/bin') + ':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')}\nUMask=0077\n"
     source = (
         shared
-        + f"Environment={quote('DATA_PATH=' + str(state / 'lxserver'))}\nEnvironment={quote('CONFIG_PATH=' + str(state / 'lxserver/config.js'))}\nEnvironment=PORT=18775\nEnvironment=BIND_IP=127.0.0.1\nExecStart={node} {quote(root / 'lxserver/index.js')}\nRestart=on-failure\nRestartSec=5\n"
+        + f"Environment={quote('DATA_PATH=' + str(state / 'lxserver'))}\nEnvironment={quote('CONFIG_PATH=' + str(state / 'lxserver/config.js'))}\nEnvironment=PORT=18775\nEnvironment=BIND_IP=127.0.0.1\nExecStart={node} {quote(root / 'lxserver/index.js')}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=5\n"
     )
     manager = (
         shared
-        + f"ExecStart={py} -m fnmusic.manager --env {quote(env)} --socket {quote(root / 'fnmusic-lx-first.sock')}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=20\nKillMode=control-group\n"
+        + f"ExecStart={py} -m fnmusic.manager --env {quote(env)} --socket {quote(root / 'fnmusic-lx-first.sock')}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=8\nKillMode=control-group\n"
     )
     proxy = (
         shared
-        + f"ExecStart={py} -m fnmusic --env {quote(env)}\nExecStartPost={py} -m scripts.wait_ready --socket /var/run/fnmusic-lx.socket\nExecStartPost={py} -m scripts.socket_control enable --state {quote(state / 'takeover.json')}\nExecStop={py} -m scripts.socket_control restore --state {quote(state / 'takeover.json')}\nExecStopPost={py} -m scripts.socket_control restore --state {quote(state / 'takeover.json')}\nRestart=no\nTimeoutStopSec=30\n"
+        + f"ExecStart={py} -m fnmusic --env {quote(env)}\nExecStartPost={py} -m scripts.wait_ready --socket /var/run/fnmusic-lx.socket\nExecStartPost={py} -m scripts.socket_control enable --state {quote(state / 'takeover.json')}\nExecStop={py} -m scripts.socket_control restore --state {quote(state / 'takeover.json')}\nExecStopPost={py} -m scripts.socket_control restore --state {quote(state / 'takeover.json')}\nRestart=no\nTimeoutStopSec=10\n"
     )
     return dict(
         zip(
@@ -170,8 +170,7 @@ def install(root, state):
 
 
 def start(root, state):
-    systemctl("start", "fnmusic-lx-source.service")
-    systemctl("start", "fnmusic-lx-manager.service")
+    systemctl("start", "fnmusic-lx-source.service", "fnmusic-lx-manager.service")
     preferences = json.loads((state / "settings.json").read_text())
     if preferences.get("takeover"):
         if not systemctl("start", "fnmusic-lx-proxy.service", check=False):
