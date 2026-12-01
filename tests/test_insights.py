@@ -1,8 +1,6 @@
 import time
-import wave
 from pathlib import Path
 
-import httpx
 import pytest
 from starlette.testclient import TestClient
 
@@ -16,7 +14,6 @@ from fnmusic.insights import (
 )
 from fnmusic.library import Library
 from fnmusic.manager import create_manager
-from library_fixtures import song
 
 
 def _seed_library_db(library, rows):
