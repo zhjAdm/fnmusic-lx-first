@@ -37,6 +37,7 @@ def create_app(
     config = config or Config.from_env()
     session_users = {}
     native_items = {}
+    bg_tasks = set()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -74,9 +75,14 @@ def create_app(
         try:
             yield
         finally:
+            for task in list(bg_tasks):
+                task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
             await app.state.playlists.stop()
             await jobs.stop()
             await app.state.transcode.stop()
+            app.state.media.close()
             await oc.aclose()
             await lc.aclose()
             await mc.aclose()
@@ -124,11 +130,19 @@ def create_app(
         )
 
     async def identity(request):
+        key = session_key(request.headers)
+        now = time.monotonic()
+        cached = session_users.get(key)
+        if cached and cached[0] > now:
+            user = cached[1]
+            request.state.music_user = user
+            app.state.jobs.touch(user, request.headers)
+            return user
         user = await app.state.official.user(request.headers)
         request.state.music_user = user
         if len(session_users) >= 500:
             session_users.pop(next(iter(session_users)))
-        session_users[session_key(request.headers)] = (time.monotonic() + 300, user)
+        session_users[key] = (now + 60, user)
         app.state.jobs.touch(user, request.headers)
         return user
 
@@ -149,21 +163,52 @@ def create_app(
 
     async def discovery_card_counts(request, user, cards):
         playlists = app.state.playlists
-        discovery_guids = {playlists.guid(user, kind) for kind in DISCOVERY_KINDS}
+        discovery_guids = {playlists.guid(user, kind): kind for kind in DISCOVERY_KINDS}
+        headers = dict(request.headers)
+        from .discovery import day_now
+        today = day_now()
 
-        async def with_count(card):
+        async def resolve_card(card):
             guid = card["guid"]
-            if guid not in discovery_guids:
+            kind = discovery_guids.get(guid)
+            if not kind:
                 return card
-            try:
-                rows = await playlists.tracks(
-                    user, guid, request.headers, app.state.official,
-                )
-            except ValueError:
-                return card
-            return dict(card, trackCount=len(rows))
+            key = playlists.discovery_key(user, kind)
+            snapshot = app.state.store.playlist_snapshot(key)
+            if snapshot is not None:
+                # Stale-while-revalidate: return immediately, refresh today's snapshot in background.
+                if playlists.discovery_due(key, today, snapshot):
+                    async def warm_bg(u=user, g=guid, h=headers):
+                        try:
+                            await playlists.tracks(u, g, h, app.state.official)
+                        except Exception:
+                            pass
 
-        return await asyncio.gather(*(with_count(card) for card in cards))
+                    task = asyncio.create_task(warm_bg())
+                    bg_tasks.add(task)
+                    task.add_done_callback(bg_tasks.discard)
+                return dict(card, trackCount=len(snapshot["tracks"]))
+            if not playlists.discovery_due(key, today, None):
+                return card
+
+            async def warm_first(u=user, g=guid, h=headers):
+                try:
+                    return await playlists.tracks(u, g, h, app.state.official)
+                except Exception:
+                    return None
+
+            task = asyncio.create_task(warm_first())
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
+            try:
+                rows = await asyncio.wait_for(asyncio.shield(task), timeout=1.5)
+                if rows is not None:
+                    return dict(card, trackCount=len(rows))
+            except TimeoutError:
+                pass
+            return card
+
+        return await asyncio.gather(*(resolve_card(card) for card in cards))
 
     async def forward(request):
         path = request.url.path + ("?" + request.url.query if request.url.query else "")
@@ -635,12 +680,34 @@ def create_app(
         from starlette.responses import Response
 
         if filename == "preset.m3u8":
-            body = app.state.transcode.playlist(item)
+            if request.method == "HEAD":
+                return Response(
+                    b"",
+                    media_type="application/vnd.apple.mpegurl",
+                    headers={"Cache-Control": "no-store"},
+                )
+            try:
+                body = await app.state.transcode.segment_playlist(
+                    item, user, request.headers, request_id=delivery_context(request)["request_id"]
+                )
+                playback_note(
+                    "play.hls_started",
+                    request,
+                    item,
+                    user,
+                    mode="hls_segment",
+                    quality="aac_128k",
+                    status=200,
+                )
+            except Exception:
+                body = app.state.transcode.playlist(item)
             return Response(
-                b"" if request.method == "HEAD" else body,
+                body,
                 media_type="application/vnd.apple.mpegurl",
                 headers={"Cache-Control": "no-store"},
             )
+        if re.fullmatch(r"seg_[0-9]{3,5}\.ts", filename):
+            return app.state.transcode.segment_file(guid, filename)
         if filename == "audio.aac":
             if request.method == "HEAD":
                 return Response(media_type="audio/aac")

@@ -2,8 +2,13 @@
 
 import asyncio
 import ipaddress
+import os
+from pathlib import Path
+import re
+import shutil
 import socket
 import time
+import uuid
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -12,6 +17,13 @@ from starlette.responses import RedirectResponse, Response
 from .streams import ClosingStream
 from .models import QUALITIES, quality_order
 from .logs import event
+
+BINDING_TTL = 1800
+STREAM_CACHE_MAX_FILES = 4
+STREAM_CACHE_MAX_BYTES = 80 * 1024 * 1024
+STREAM_CACHE_MAX_SINGLE = 32 * 1024 * 1024
+RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+CONTENT_RANGE_TOTAL_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)")
 
 MEDIA_HEADERS = {
     "content-type",
@@ -95,7 +107,72 @@ async def open_media(client, method, url, headers=None):
     raise MediaResponseError(response, "redirect_limit")
 
 
-async def stream_response(response, head=False):
+def _response_total_bytes(status_code, headers):
+    cr = headers.get("content-range", "")
+    match = CONTENT_RANGE_TOTAL_RE.fullmatch(cr.strip())
+    if match:
+        return int(match.group(1))
+    if status_code == 200:
+        cl = headers.get("content-length", "")
+        if cl.isdigit():
+            return int(cl)
+    return 0
+
+
+def _serve_cached_file(path, content_type, range_header, head):
+    size = path.stat().st_size
+    if size <= 0:
+        return None
+    start, end = 0, size - 1
+    status = 200
+    if range_header:
+        match = RANGE_RE.fullmatch(range_header.strip())
+        if not match:
+            return None
+        s_str, e_str = match.group(1), match.group(2)
+        if not s_str and not e_str:
+            return None
+        if s_str:
+            start = int(s_str)
+            end = min(int(e_str), size - 1) if e_str else size - 1
+        else:
+            suffix = int(e_str)
+            start = max(0, size - suffix)
+            end = size - 1
+        if start >= size or start > end:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+        status = 206
+    length = end - start + 1
+    headers = {
+        "content-type": content_type or "audio/mpeg",
+        "content-length": str(length),
+        "accept-ranges": "bytes",
+        "X-Accel-Buffering": "no",
+        "Cache-Control": "no-store",
+    }
+    if status == 206:
+        headers["content-range"] = f"bytes {start}-{end}/{size}"
+    if head:
+        return Response(status_code=status, headers=headers)
+
+    async def body():
+        remaining = length
+        with path.open("rb") as fh:
+            fh.seek(start)
+            while remaining > 0:
+                chunk = fh.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    async def noop():
+        return None
+
+    return ClosingStream(body(), status_code=status, headers=headers, close=noop)
+
+
+async def stream_response(response, head=False, *, cache_sink=None):
     headers = {k: v for k, v in response.headers.items() if k.lower() in MEDIA_HEADERS}
     headers.update({"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
     if head:
@@ -109,16 +186,75 @@ async def stream_response(response, head=False):
         raise
 
     async def body():
+        sink = None
+        written = 0
+        expected = int(headers.get("content-length") or 0) if response.status_code == 200 else 0
+        if (
+            cache_sink is not None
+            and response.status_code == 200
+            and 0 < expected <= STREAM_CACHE_MAX_SINGLE
+        ):
+            try:
+                sink = cache_sink.open_writer()
+            except OSError:
+                sink = None
+        completed = False
         try:
+            if sink:
+                sink.write(first)
+                written += len(first)
             yield first
             async for chunk in iterator:
+                if sink:
+                    written += len(chunk)
+                    if written <= STREAM_CACHE_MAX_SINGLE:
+                        sink.write(chunk)
+                    else:
+                        cache_sink.abort(sink)
+                        sink = None
                 yield chunk
+            completed = True
         finally:
             await response.aclose()
+            if sink:
+                if completed and written == expected:
+                    cache_sink.commit(sink, headers.get("content-type", "audio/mpeg"))
+                else:
+                    cache_sink.abort(sink)
 
     return ClosingStream(
         body(), status_code=response.status_code, headers=headers, close=response.aclose
     )
+
+
+class _CacheSink:
+    def __init__(self, media, key):
+        self.media = media
+        self.key = key
+        self.tmp = None
+
+    def open_writer(self):
+        self.media.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.tmp = self.media.cache_dir / f".{self.key}-{uuid.uuid4().hex}.part"
+        fd = os.open(self.tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        return os.fdopen(fd, "wb")
+
+    def commit(self, fh, content_type):
+        try:
+            fh.close()
+            final = self.media.cache_dir / f"{self.key}.bin"
+            self.tmp.replace(final)
+            self.media._record_cache(self.key, final, content_type)
+        except OSError:
+            self.abort(fh)
+
+    def abort(self, fh):
+        try:
+            fh.close()
+        except OSError:
+            pass
+        if self.tmp:
+            self.tmp.unlink(missing_ok=True)
 
 
 class Media:
@@ -131,13 +267,60 @@ class Media:
             config,
         )
         self.bindings = {}
+        self.cache_dir = Path(config.data_dir) / "stream-cache"
+        self.cache_index = {}
+
+    def close(self):
+        if self.cache_dir.exists():
+            shutil.rmtree(self.cache_dir, ignore_errors=True)
+        self.cache_index.clear()
+
+    def _cache_key(self, guid, quality):
+        safe_g = re.sub(r"[^A-Za-z0-9_-]", "", str(guid or ""))[:48]
+        safe_q = re.sub(r"[^A-Za-z0-9_-]", "", str(quality or "raw"))[:16]
+        return f"{safe_g}-{safe_q}"
+
+    def _record_cache(self, key, path, content_type):
+        self.cache_index[key] = (time.monotonic(), path, content_type)
+        self._evict_cache(keep=key)
+
+    def _evict_cache(self, keep=None):
+        entries = []
+        total = 0
+        for key, (ts, path, ct) in list(self.cache_index.items()):
+            if not path.is_file():
+                self.cache_index.pop(key, None)
+                continue
+            sz = path.stat().st_size
+            total += sz
+            entries.append((ts, key, path, sz))
+        entries.sort(key=lambda item: item[0])
+        while entries and (len(entries) > STREAM_CACHE_MAX_FILES or total > STREAM_CACHE_MAX_BYTES):
+            _ts, key, path, sz = entries.pop(0)
+            if key == keep:
+                continue
+            path.unlink(missing_ok=True)
+            self.cache_index.pop(key, None)
+            total -= sz
+
+    def _try_cache(self, guid, quality, range_header, head):
+        key = self._cache_key(guid, quality)
+        entry = self.cache_index.get(key)
+        if not entry:
+            return None
+        _ts, path, content_type = entry
+        if not path.is_file():
+            self.cache_index.pop(key, None)
+            return None
+        self.cache_index[key] = (time.monotonic(), path, content_type)
+        return _serve_cached_file(path, content_type, range_header, head)
 
     def remember(self, user, guid, target):
         now = time.monotonic()
         self.bindings = {k: v for k, v in self.bindings.items() if v[0] > now}
         if len(self.bindings) >= 2048:
             self.bindings.pop(next(iter(self.bindings)))
-        self.bindings[(user, guid)] = (now + 300, target)
+        self.bindings[(user, guid)] = (now + BINDING_TTL, target)
 
     async def play(
         self, track, user, headers, range_header, head, *, force_proxy=False
@@ -154,11 +337,45 @@ class Media:
                 )
                 result.fnmusic_mode = "local"
                 return result
-            result = await self.deliver(
-                target, range_header, head, force_proxy=force_proxy
-            )
+            quality = target.get("fnmusic_quality", "")
+            cached = self._try_cache(track["guid"], quality, range_header, head)
+            if cached is not None:
+                cached.fnmusic_mode = "proxy"
+                cached.fnmusic_quality = quality
+                return cached
+            try:
+                result = await self.deliver(
+                    target, range_header, head, force_proxy=force_proxy
+                )
+            except (httpx.HTTPError, ValueError, OSError) as exc:
+                if not quality:
+                    raise HTTPException(409, "播放资源已过期，请重新播放") from exc
+                # Upstream signed URL may have expired; re-resolve the same quality
+                # and verify total byte length before allowing seamless resume.
+                try:
+                    fresh = await self.lx.resolve(track["raw"], quality)
+                    result = await self.deliver(
+                        fresh, range_header, head, force_proxy=True
+                    )
+                except (httpx.HTTPError, ValueError, OSError) as exc2:
+                    raise HTTPException(409, "播放资源已过期，请重新播放") from exc2
+                expected_total = int(target.get("fnmusic_total_bytes") or 0)
+                actual_total = _response_total_bytes(result.status_code, result.headers)
+                if expected_total and actual_total and actual_total != expected_total:
+                    if hasattr(result, "aclose"):
+                        await result.aclose()
+                    raise HTTPException(409, "播放资源已变化，请重新播放")
+                self.remember(
+                    user,
+                    track["guid"],
+                    {
+                        **fresh,
+                        "fnmusic_quality": quality,
+                        "fnmusic_total_bytes": actual_total or expected_total,
+                    },
+                )
             result.fnmusic_mode = "direct" if result.status_code == 302 else "proxy"
-            result.fnmusic_quality = target.get("fnmusic_quality", "")
+            result.fnmusic_quality = quality
             return result
         last_error = None
         if self.official:
@@ -194,12 +411,40 @@ class Media:
                 q for q in quality_order(qualities) if QUALITIES.index(q) >= floor
             ]
             for quality in qualities:
+                cached = (
+                    self._try_cache(track["guid"], quality, range_header, head)
+                    if (force_proxy or self.config.play_mode == "proxy")
+                    else None
+                )
+                if cached is not None:
+                    self.remember(
+                        user,
+                        track["guid"],
+                        {"url": "", "fnmusic_quality": quality, "fnmusic_total_bytes": _response_total_bytes(cached.status_code, cached.headers)},
+                    )
+                    cached.fnmusic_mode = "proxy"
+                    cached.fnmusic_quality = quality
+                    return cached
                 try:
                     target = await self.lx.resolve(track["raw"], quality)
-                    result = await self.deliver(
-                        target, range_header, head, force_proxy=force_proxy
+                    sink = (
+                        _CacheSink(self, self._cache_key(track["guid"], quality))
+                        if (force_proxy or self.config.play_mode == "proxy")
+                        else None
                     )
-                    self.remember(user, track["guid"], {**target, "fnmusic_quality": quality})
+                    result = await self.deliver(
+                        target, range_header, head, force_proxy=force_proxy, cache_sink=sink
+                    )
+                    total_bytes = _response_total_bytes(result.status_code, result.headers)
+                    self.remember(
+                        user,
+                        track["guid"],
+                        {
+                            **target,
+                            "fnmusic_quality": quality,
+                            "fnmusic_total_bytes": total_bytes,
+                        },
+                    )
                     result.fnmusic_mode = (
                         "direct" if result.status_code == 302 else "proxy"
                     )
@@ -236,7 +481,7 @@ class Media:
             )
         raise HTTPException(502, "在线音源和本地曲库均无可用资源") from last_error
 
-    async def deliver(self, target, range_header, head, *, force_proxy=False):
+    async def deliver(self, target, range_header, head, *, force_proxy=False, cache_sink=None):
         url = target["url"]
         media_headers = dict(target.get("headers") or {})
         if (
@@ -272,4 +517,4 @@ class Media:
         ):
             await response.aclose()
             raise HTTPException(409, "音源不支持当前断点，请重新播放")
-        return await stream_response(response, head)
+        return await stream_response(response, head, cache_sink=cache_sink)
