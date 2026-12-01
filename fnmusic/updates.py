@@ -81,7 +81,9 @@ class Updater:
         self.download_lock = asyncio.Lock()
         self.path = config.data_dir / 'updates/update.fpk'
         self.settings_path = config.data_dir / 'update-settings.json'
-        self.directory = json.loads(self.settings_path.read_text()).get('download_dir', '') if self.settings_path.exists() else ''
+        saved_settings = json.loads(self.settings_path.read_text()) if self.settings_path.exists() else {}
+        self.directory = saved_settings.get('download_dir', '') if isinstance(saved_settings, dict) else ''
+        self.mirror_prefix = saved_settings.get('mirror_prefix', '') if isinstance(saved_settings, dict) else ''
         self.validate_dir = validate_dir
         self.package_mode = 0o600
         self.installer = SelfUpgrade(config, current=current, arch=self.arch)
@@ -95,6 +97,7 @@ class Updater:
         return {'current': self.current, 'arch': self.arch, 'release_url': RELEASES,
                 'latest': self.latest, 'available': bool(self.latest and version(self.latest['version']) > version(self.current)),
                 'download_dir': self.directory,
+                'mirror_prefix': self.mirror_prefix,
                 'effective_dir': self.directory or str((self.config.data_dir / 'updates').resolve()),
                 'download': dict(self.download), 'upgrade': upgrade}
 
@@ -110,29 +113,47 @@ class Updater:
         except (OSError, RuntimeError):
             raise ValueError('安装包目录不可用，请检查存储卷和写入权限') from None
 
-    async def save_directory(self, value):
+    @staticmethod
+    def validate_mirror(value):
+        if value is None or value == '':
+            return ''
+        if not isinstance(value, str) or len(value) > 512 or any(ord(c) <= 32 for c in value):
+            raise ValueError('加速镜像地址格式无效，请填写 https:// 开头的地址或留空')
+        parts = urlsplit(value.strip())
+        if parts.scheme != 'https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+            raise ValueError('加速镜像仅支持 https:// 开头的域名地址，或留空直连官方')
+        return value.strip().rstrip('/') + '/'
+
+    async def save_directory(self, value, mirror_prefix=None):
         async with self.download_lock:
             if (self.task and not self.task.done()) or self.installer.state()['state'] in ACTIVE:
-                raise ValueError('安装包正在下载，请完成后再修改目录')
+                raise ValueError('安装包正在下载，请完成后再修改设置')
             folder = await asyncio.to_thread(self.validate_folder, value)
             directory = str(folder) if folder is not None else ''
+            mirror = self.mirror_prefix if mirror_prefix is None else self.validate_mirror(mirror_prefix)
             try:
-                atomic_text(self.settings_path, json.dumps({'download_dir': directory}, ensure_ascii=False) + '\n')
+                atomic_text(
+                    self.settings_path,
+                    json.dumps({'download_dir': directory, 'mirror_prefix': mirror}, ensure_ascii=False) + '\n',
+                )
             except OSError:
-                raise ValueError('无法保存安装包目录，请检查扩展数据目录权限') from None
+                raise ValueError('无法保存更新设置，请检查扩展数据目录权限') from None
             self.directory = directory
+            self.mirror_prefix = mirror
             return self.state()
 
-    async def open(self, url):
+    async def _open_once(self, url, *, headers=None, extra_hosts=()):
+        allowed_hosts = HOSTS | set(extra_hosts)
         last_exc = None
         for attempt in range(3):
             current = url
             try:
                 for _ in range(6):
                     parts = urlsplit(current)
-                    if parts.scheme != 'https' or parts.hostname not in HOSTS or parts.port not in (None, 443) or parts.username or parts.password:
+                    if parts.scheme != 'https' or parts.hostname not in allowed_hosts or parts.port not in (None, 443) or parts.username or parts.password:
                         raise ValueError('更新下载地址不受信任')
-                    response = await self.client.send(self.client.build_request('GET', current), stream=True, follow_redirects=False)
+                    req = self.client.build_request('GET', current, headers=headers or None)
+                    response = await self.client.send(req, stream=True, follow_redirects=False)
                     if response.status_code in (301, 302, 303, 307, 308):
                         location = response.headers.get('location')
                         await response.aclose()
@@ -154,8 +175,22 @@ class Updater:
                 await asyncio.sleep(1 + attempt)
         raise last_exc
 
-    async def small(self, url, limit):
-        response = await self.open(url)
+    async def open(self, url, *, headers=None, allow_mirror=False):
+        if allow_mirror and self.mirror_prefix:
+            mirror_host = urlsplit(self.mirror_prefix).hostname
+            try:
+                return await self._open_once(
+                    self.mirror_prefix + url,
+                    headers=headers,
+                    extra_hosts=(mirror_host,) if mirror_host else (),
+                )
+            except (httpx.HTTPError, ValueError):
+                # Mirror unavailable; transparently fall back to official GitHub.
+                pass
+        return await self._open_once(url, headers=headers)
+
+    async def small(self, url, limit, *, allow_mirror=False):
+        response = await self.open(url, allow_mirror=allow_mirror)
         data = bytearray()
         try:
             async for block in response.aiter_bytes():
@@ -250,7 +285,7 @@ class Updater:
         try:
             base = RELEASES + '/download/' + release['tag'] + '/'
             name = release['filename']
-            checksum = (await self.small(base + name + '.sha256', 1024)).decode('ascii').strip()
+            checksum = (await self.small(base + name + '.sha256', 1024, allow_mirror=True)).decode('ascii').strip()
             match = re.fullmatch(r'([a-fA-F0-9]{64})[ \t]+\*?' + re.escape(name), checksum)
             if not match:
                 raise ValueError('安装包校验文件无效')
@@ -265,23 +300,60 @@ class Updater:
                     size = os.fstat(cached.fileno()).st_size
                 self.download.update(state='ready', filename=name, path=str(self.path), sha256=expected, received=size, total=size)
                 return
-            response = await self.open(base + name)
-            total = int(response.headers.get('content-length') or 0)
-            if total < 0 or total > MAX_PACKAGE or response.status_code != 200:
-                raise ValueError('安装包响应大小或状态无效')
-            self.download['total'] = total
             temporary = folder / (uuid.uuid4().hex + '.part')
             sha = hashlib.sha256()
             count = 0
+            total = 0
             fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(fd, 'wb') as output:
-                async for block in response.aiter_bytes(1024 * 1024):
-                    count += len(block)
-                    if count > MAX_PACKAGE:
-                        raise ValueError('安装包超过大小限制')
-                    sha.update(block)
-                    output.write(block)
-                    self.download['received'] = count
+                for attempt in range(6):
+                    req_headers = {'Range': f'bytes={count}-'} if count > 0 else None
+                    try:
+                        response = await self.open(base + name, headers=req_headers, allow_mirror=True)
+                        if count > 0 and response.status_code == 206:
+                            cr = response.headers.get('content-range', '')
+                            cr_match = re.fullmatch(r'bytes\s+(\d+)-(\d+)/(\d+)', cr.strip())
+                            if not cr_match or int(cr_match.group(1)) != count:
+                                await response.aclose()
+                                response = None
+                                raise ValueError('断点续传响应偏移不匹配')
+                            resp_total = int(cr_match.group(3))
+                            if total and resp_total != total:
+                                await response.aclose()
+                                response = None
+                                raise ValueError('安装包总大小发生变化')
+                            total = resp_total
+                        elif response.status_code == 200:
+                            if count > 0:
+                                output.seek(0)
+                                output.truncate(0)
+                                sha = hashlib.sha256()
+                                count = 0
+                            total = int(response.headers.get('content-length') or 0)
+                            if total < 0 or total > MAX_PACKAGE:
+                                raise ValueError('安装包响应大小或状态无效')
+                        else:
+                            raise ValueError('安装包响应大小或状态无效')
+                        self.download['total'] = total
+                        async for block in response.aiter_bytes():
+                            count += len(block)
+                            if count > MAX_PACKAGE:
+                                raise ValueError('安装包超过大小限制')
+                            sha.update(block)
+                            output.write(block)
+                            self.download['received'] = count
+                        await response.aclose()
+                        response = None
+                        if total and count < total:
+                            raise httpx.ReadError('Incomplete download stream')
+                        break
+                    except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError):
+                        if response:
+                            await response.aclose()
+                            response = None
+                        if attempt == 5:
+                            raise
+                        await asyncio.sleep(min(5, 1 + attempt))
                 output.flush()
                 os.fsync(output.fileno())
                 if not count or (total and count != total) or sha.hexdigest() != expected:

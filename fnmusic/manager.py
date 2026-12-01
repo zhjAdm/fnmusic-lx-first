@@ -430,7 +430,10 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None, m
     @router.post("/api/update/settings")
     async def save_update_settings(request: Request):
         data = await body(request)
-        return await updater.save_directory(data.get("download_dir"))
+        return await updater.save_directory(
+            data.get("download_dir"),
+            mirror_prefix=data.get("mirror_prefix") if "mirror_prefix" in data else None,
+        )
 
     @router.post("/api/update/download")
     async def download_update(request: Request):

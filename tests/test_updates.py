@@ -320,3 +320,74 @@ async def test_shutdown_cancels_download_and_closes_response(tmp_path):
         assert update.task.done() and slow.closed
         assert update.download['state'] == 'error'
         assert not list(update.path.parent.glob('*.part'))
+
+
+@pytest.mark.asyncio
+async def test_download_resumes_with_range_after_midstream_interrupt(tmp_path):
+    name = 'fnmusic-lx-first-0.1.9-x86.fpk'
+    payload = b'0123456789abcdef'
+    expected = hashlib.sha256(payload).hexdigest()
+    ranges_seen = []
+
+    class BrokenFirst(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield payload[:6]
+            raise httpx.ReadError('connection reset')
+
+    def response(request):
+        if request.url.host == 'api.github.com':
+            return httpx.Response(200, json={'tag_name': 'v0.1.9', 'assets': [{'name': name}, {'name': name + '.sha256'}]})
+        if request.url.path.endswith('.sha256'):
+            return httpx.Response(200, text=f'{expected}  {name}')
+        rng = request.headers.get('range')
+        ranges_seen.append(rng)
+        if not rng:
+            return httpx.Response(200, headers={'content-length': str(len(payload))}, stream=BrokenFirst())
+        assert rng == 'bytes=6-'
+        return httpx.Response(
+            206,
+            content=payload[6:],
+            headers={'content-range': f'bytes 6-{len(payload)-1}/{len(payload)}'},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        update = Updater(Config(data_dir=tmp_path), client=client, arch='x86', current='0.1.8')
+        await update.check()
+        await update.start_download()
+        await update.task
+        assert update.download['state'] == 'ready'
+        assert ranges_seen == [None, 'bytes=6-']
+        assert update.path.read_bytes() == payload
+
+
+@pytest.mark.asyncio
+async def test_mirror_prefix_used_and_falls_back_to_official(tmp_path):
+    name = 'fnmusic-lx-first-0.1.9-x86.fpk'
+    payload = b'mirror-package'
+    expected = hashlib.sha256(payload).hexdigest()
+    hosts = []
+
+    def response(request):
+        hosts.append(request.url.host)
+        if request.url.host == 'api.github.com':
+            return httpx.Response(200, json={'tag_name': 'v0.1.9', 'assets': [{'name': name}, {'name': name + '.sha256'}]})
+        if request.url.host == 'mirror.example.com':
+            if request.url.path.endswith('.sha256'):
+                return httpx.Response(502)
+            return httpx.Response(200, content=payload, headers={'content-length': str(len(payload))})
+        if request.url.path.endswith('.sha256'):
+            return httpx.Response(200, text=f'{expected}  {name}')
+        return httpx.Response(200, content=payload, headers={'content-length': str(len(payload))})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        update = Updater(Config(data_dir=tmp_path), client=client, arch='x86', current='0.1.8')
+        with pytest.raises(ValueError):
+            await update.save_directory('', mirror_prefix='http://insecure.example.com')
+        state = await update.save_directory('', mirror_prefix='https://mirror.example.com')
+        assert state['mirror_prefix'] == 'https://mirror.example.com/'
+        await update.check()
+        await update.start_download()
+        await update.task
+        assert update.download['state'] == 'ready'
+        assert 'mirror.example.com' in hosts
+        assert 'github.com' in hosts

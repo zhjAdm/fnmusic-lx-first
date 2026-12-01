@@ -59,9 +59,9 @@ const download=state.download||{};const upgrade=state.upgrade||{};
 const upgrading=['downloading','preparing','queued','installing','verifying','unknown'].includes(upgrade.state);
 const downloading=download.state==='downloading';const working=downloading||upgrading;
 if(upgrading)upgradeWaiting=true;
-if(!updateDirty)$('update-directory').value=state.download_dir||'';
-$('update-directory').disabled=busy||working;$('update-directory-save').disabled=busy||working;
-$('update-directory-note').textContent=updateDirty?'目录尚未保存，请先保存再下载。':'当前下载目录：'+(state.effective_dir||'扩展私有目录')+(working?' · 任务进行中，完成后可修改目录':'');
+if(!updateDirty){$('update-directory').value=state.download_dir||'';if($('update-mirror'))$('update-mirror').value=state.mirror_prefix||'';}
+$('update-directory').disabled=busy||working;if($('update-mirror'))$('update-mirror').disabled=busy||working;$('update-directory-save').disabled=busy||working;
+$('update-directory-note').textContent=updateDirty?'设置尚未保存，请先保存再下载。':'当前下载目录：'+(state.effective_dir||'扩展私有目录')+(state.mirror_prefix?' · 加速镜像：'+state.mirror_prefix:' · 直连 GitHub 官方')+(working?' · 任务进行中，完成后可修改':'');
 $('update-location').hidden=download.state!=='ready'||!download.path;$('update-location').textContent=download.path?'NAS 安装包位置：'+download.path:'';
 $('update-current').textContent=state.current?'v'+state.current:'—';$('update-arch').textContent=state.arch==='x86'?'Intel / AMD · x86':state.arch==='arm'?'ARM64':'暂不支持的设备架构';
 $('update-latest').textContent=state.latest?'v'+state.latest.version:'尚未检查';$('update-status').textContent=state.latest?(state.available?'发现新版本，可下载安装包。':'当前无需更新。'):'点击检查更新获取最新版本。';
@@ -81,7 +81,7 @@ $('update-notes').textContent=state.latest?.notes||'';$('update-notes').hidden=!
 }
 async function refreshUpdate(){if(busy)return;try{renderUpdate(await api('update'));}catch(error){if(upgradeWaiting)$('upgrade-note').textContent='升级期间连接暂时中断，正在等待新版管理服务重新连接…';else $('update-note').textContent='读取更新状态失败：'+error.message;}}
 $('update-directory-form').addEventListener('input',()=>{updateDirty=true;$('update-directory-note').textContent='目录尚未保存，请先保存再下载。';});
-$('update-directory-form').addEventListener('submit',event=>{event.preventDefault();action(async()=>{const state=await api('update/settings',{download_dir:$('update-directory').value.trim()});updateDirty=false;renderUpdate(state);message('安装包下载目录已保存，之后的下载将使用此目录。');});});
+$('update-directory-form').addEventListener('submit',event=>{event.preventDefault();action(async()=>{const state=await api('update/settings',{download_dir:$('update-directory').value.trim(),mirror_prefix:$('update-mirror')?$('update-mirror').value.trim():''});updateDirty=false;renderUpdate(state);message('更新下载设置已保存，之后的下载将使用此配置。');});});
 $('update-check').addEventListener('click',()=>action(async()=>{message('正在检查 GitHub 发布版本…');const state=await api('update/check',{});renderUpdate(state);message(state.available?'发现新版本，可以下载。':'检查完成，当前无需更新。');}));
 $('update-download').addEventListener('click',()=>action(async()=>{if(updateDirty)throw Error('请先保存安装包下载目录。');renderUpdate(await api('update/download',{}));message('已开始下载安装包，完成后将显示 NAS 保存位置。');}));
 $('update-install').addEventListener('click',()=>action(async()=>{if(updateDirty)throw Error('请先保存安装包下载目录。');renderUpdate(await api('update/install',{confirm:true}));message('已开始下载并升级，期间扩展会短暂重启，请等待此页重新连接。');}));
