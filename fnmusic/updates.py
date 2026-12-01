@@ -124,25 +124,35 @@ class Updater:
             return self.state()
 
     async def open(self, url):
-        for _ in range(6):
-            parts = urlsplit(url)
-            if parts.scheme != 'https' or parts.hostname not in HOSTS or parts.port not in (None, 443) or parts.username or parts.password:
-                raise ValueError('更新下载地址不受信任')
-            response = await self.client.send(self.client.build_request('GET', url), stream=True, follow_redirects=False)
-            if response.status_code in (301, 302, 303, 307, 308):
-                location = response.headers.get('location')
-                await response.aclose()
-                if not location:
-                    raise ValueError('更新下载跳转无效')
-                url = urljoin(url, location)
-                continue
+        last_exc = None
+        for attempt in range(3):
+            current = url
             try:
-                response.raise_for_status()
-            except BaseException:
-                await response.aclose()
-                raise
-            return response
-        raise ValueError('更新下载跳转次数过多')
+                for _ in range(6):
+                    parts = urlsplit(current)
+                    if parts.scheme != 'https' or parts.hostname not in HOSTS or parts.port not in (None, 443) or parts.username or parts.password:
+                        raise ValueError('更新下载地址不受信任')
+                    response = await self.client.send(self.client.build_request('GET', current), stream=True, follow_redirects=False)
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get('location')
+                        await response.aclose()
+                        if not location:
+                            raise ValueError('更新下载跳转无效')
+                        current = urljoin(current, location)
+                        continue
+                    try:
+                        response.raise_for_status()
+                    except BaseException:
+                        await response.aclose()
+                        raise
+                    return response
+                raise ValueError('更新下载跳转次数过多')
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                last_exc = exc
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(1 + attempt)
+        raise last_exc
 
     async def small(self, url, limit):
         response = await self.open(url)

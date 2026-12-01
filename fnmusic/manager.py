@@ -21,6 +21,8 @@ from .insights import (
     listening_profile,
     probe_lossless,
     quality_upgrade_radar,
+    trash_library_files,
+    versions_and_duplicates,
 )
 from .lx import LX
 from .lyrics import LyricsService
@@ -159,6 +161,7 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None, m
             "/api/health/sources/reset": "source_health.reset",
             "/api/insights/upgrades/probe": "upgrade.probe",
             "/api/insights/upgrades/download": "upgrade.download",
+            "/api/insights/files/trash": "library.trash",
         }
         try:
             response = await call_next(request)
@@ -312,6 +315,16 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None, m
     async def insights_health():
         result = await asyncio.to_thread(library_health, library)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/insights/versions")
+    async def insights_versions(q: str = "", kind: str = "all", page: int = 1, size: int = 25):
+        result = await asyncio.to_thread(versions_and_duplicates, library, q, kind, page, size)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/insights/files/trash")
+    async def insights_trash_files(request: Request):
+        data = await body(request)
+        return await asyncio.to_thread(trash_library_files, library, data.get("paths"))
 
     @router.get("/api/insights/upgrades")
     async def insights_upgrades(q: str = "", page: int = 1, size: int = 25, only_played: bool = False):

@@ -118,6 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -134,11 +135,58 @@ jobs:
             exit 1
           fi
           python3 -m scripts.verify_fpk dist/*.fpk
-          cat > release-notes.md <<'NOTES'
-          在飞牛应用中心手动安装/升级：Intel/AMD选择x86，ARM64选择arm；无需卸载。
-          配套SHA256文件用于校验。管理页支持检查新版本、仅下载或下载并升级；自动升级需要可用的本地应用中心升级接口，不支持时请手动安装。
-          这是开发版；真实音源播放失败、官方HLS超时等问题请结合运行日志继续确认。软件包不含付费音源或密钥。
-          NOTES
-          printf '\n来源构建：%s/%s/actions/runs/%s\n源码提交：%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SHA" >> release-notes.md
+          prev_tag=$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$tag" | head -n 1 || true)
+          python3 - "$prev_tag" "$tag" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SHA" <<'PY' > release-notes.md
+          import subprocess, sys
+
+          prev_tag, tag, server, repo, run_id, sha = sys.argv[1:]
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD~20..HEAD"
+          raw = subprocess.run(
+              ["git", "log", "--no-merges", "--pretty=format:%h\t%s", rev_range],
+              capture_output=True, text=True, check=False,
+          ).stdout.splitlines()
+
+          groups = {"新增功能": [], "性能优化": [], "问题修复": [], "其他变更": []}
+          for line in raw:
+              if "\t" not in line:
+                  continue
+              h, msg = line.split("\t", 1)
+              low = msg.lower()
+              if low.startswith("chore: bump version"):
+                  continue
+              if low.startswith("feat"):
+                  groups["新增功能"].append(f"- {msg} ({h})")
+              elif low.startswith("perf"):
+                  groups["性能优化"].append(f"- {msg} ({h})")
+              elif low.startswith("fix"):
+                  groups["问题修复"].append(f"- {msg} ({h})")
+              else:
+                  groups["其他变更"].append(f"- {msg} ({h})")
+
+          out = [f"## {tag} 更新内容\n"]
+          has_any = False
+          for title, items in groups.items():
+              if items:
+                  has_any = True
+                  out.append(f"### {title}")
+                  out.extend(items)
+                  out.append("")
+          if not has_any:
+              out.append("- 常规维护与构建更新\n")
+
+          if prev_tag:
+              out.append(f"完整变更对比：{server}/{repo}/compare/{prev_tag}...{tag}\n")
+
+          out.extend([
+              "### 安装说明",
+              "- 在飞牛应用中心手动安装/升级：Intel/AMD 选择 `x86`，ARM64 选择 `arm`，无需卸载。",
+              "- 配套 `.sha256` 文件用于校验；管理页支持检查更新、仅下载或下载并升级（不支持自动升级时请手动安装）。",
+              "- 软件包不含付费音源或密钥。",
+              "",
+              f"来源构建：{server}/{repo}/actions/runs/{run_id}",
+              f"源码提交：{sha}",
+          ])
+          print("\n".join(out))
+          PY
           gh release create "$tag" dist/*.fpk dist/*.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "fnMusic LX 扩展 $tag" --notes-file release-notes.md --draft
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

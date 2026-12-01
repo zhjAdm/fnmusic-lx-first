@@ -1,3 +1,3 @@
 """An LX-first extension for fnOS Music."""
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"

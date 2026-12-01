@@ -124,7 +124,10 @@ def walk(roots):
             raise error
 
         for base, dirs, files in os.walk(root, followlinks=False, onerror=failed):
-            dirs[:] = [d for d in dirs if not (Path(base) / d).is_symlink()]
+            dirs[:] = [
+                d for d in dirs
+                if d != ".fnmusic-trash" and not (Path(base) / d).is_symlink()
+            ]
             for name in files:
                 path = Path(base) / name
                 if (

@@ -11,6 +11,8 @@ from fnmusic.insights import (
     listening_profile,
     probe_lossless,
     quality_upgrade_radar,
+    trash_library_files,
+    versions_and_duplicates,
 )
 from fnmusic.library import Library
 from fnmusic.manager import create_manager
@@ -274,3 +276,70 @@ def test_manager_exposes_all_new_endpoints(tmp_path):
             json={"title": "Song", "artist": "Singer", "duration": 200000},
         )
         assert pr.status_code == 200 and pr.json()["total"] == 1
+        assert client.get("/api/insights/versions", headers=admin_get).status_code == 200
+
+
+def test_versions_and_duplicates_and_safe_trash(tmp_path):
+    config = Config(data_dir=tmp_path / "state")
+    library = Library(config, validator=lambda roots: roots)
+    root = tmp_path / "music"
+    root.mkdir()
+    flac_file = root / "song.flac"
+    mp3_file = root / "song.mp3"
+    live_file = root / "song_live.mp3"
+    outside = tmp_path / "outside.mp3"
+    for f, content in [(flac_file, b"f" * 4000), (mp3_file, b"m" * 1000), (live_file, b"l" * 1200), (outside, b"x")]:
+        f.write_bytes(content)
+
+    library.save([str(root)], False)
+    db = library.connect()
+    try:
+        for path, title, br, sz in [
+            (flac_file, "我的天空", 980, 4000),
+            (mp3_file, "我的天空", 320, 1000),
+            (live_file, "我的天空 (Live)", 320, 1200),
+        ]:
+            library.store_metadata(
+                db,
+                {
+                    "path": str(path),
+                    "title": title,
+                    "artist": "南征北战",
+                    "album": "专辑",
+                    "genre": "Pop",
+                    "duration": 200000,
+                    "bitrate": br,
+                    "sample_rate": 44100,
+                    "size": sz,
+                    "mtime_ns": 1,
+                },
+                str(root),
+                "run1",
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    res = versions_and_duplicates(library)
+    assert res["total"] == 1
+    grp = res["items"][0]
+    assert grp["kind"] == "mixed"
+    assert grp["cleanable_paths"] == [str(mp3_file)]
+    assert grp["reclaimable_bytes"] == 1000
+    # Live version is distinct and NOT marked cleanable
+    live_entry = next(f for f in grp["files"] if f["version"] == "Live")
+    assert live_entry["cleanable"] is False
+
+    # Trash mp3_file and try outside path (must reject outside safely)
+    trashed = trash_library_files(library, [str(mp3_file), str(outside)])
+    assert trashed["moved_count"] == 1
+    assert trashed["freed_bytes"] == 1000
+    assert len(trashed["failed"]) == 1
+    assert not mp3_file.exists()
+    assert (root / ".fnmusic-trash" / "song.mp3").is_file()
+    assert outside.exists()
+
+    # After trashing mp3, only flac and live remain (variants, 0 cleanable)
+    after = versions_and_duplicates(library)
+    assert after["items"][0]["kind"] == "variants"
+    assert after["items"][0]["cleanable_paths"] == []

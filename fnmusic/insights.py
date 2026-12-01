@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import shutil
 import time
 
 import httpx
@@ -513,4 +514,199 @@ def library_health(library):
             "missing_genre": {"count": len(missing_genre), "samples": sample(missing_genre)},
             "short_or_broken": {"count": len(short_or_broken), "samples": sample(short_or_broken)},
         },
+    }
+
+
+def versions_and_duplicates(library, q="", kind="all", page=1, size=25):
+    """Unified view combining version radar and duplicate file detection with safe cleanup suggestions."""
+    if (
+        not isinstance(q, str)
+        or len(q) > 200
+        or kind not in {"all", "mixed", "duplicate", "variants"}
+        or type(page) is not int
+        or not 1 <= page <= 1000000
+        or type(size) is not int
+        or not 1 <= size <= 100
+    ):
+        raise ValueError("版本与重复查询参数无效")
+
+    rows = _library_rows(library)
+    groups = {}
+    for row in rows:
+        base_title, label = version_title(row["title"])
+        artist_norm = normalize(row["artist"])
+        if not base_title or not artist_norm or artist_norm in {"未知歌手", "unknown"}:
+            continue
+        bitrate, estimated = _effective_bitrate(row)
+        groups.setdefault((normalize(base_title), artist_norm), []).append(
+            {
+                "title": row["title"],
+                "base_title": base_title,
+                "artist": row["artist"],
+                "album": row["album"],
+                "duration": row["duration"],
+                "path": row["path"],
+                "size": int(row.get("size") or 0),
+                "version": label,
+                "format": _format_name(row["path"]),
+                "is_lossless": _is_lossless(row["path"]),
+                "bitrate": bitrate,
+                "bitrate_estimated": estimated,
+            }
+        )
+
+    keyword = normalize(q)
+    items = []
+    total_reclaimable = 0
+    counts = {"mixed": 0, "duplicate": 0, "variants": 0}
+
+    for (_t, _a), files in sorted(groups.items()):
+        if len(files) < 2:
+            continue
+        # Group by version label to distinguish true duplicates from distinct versions (e.g. Live vs Studio).
+        by_label = {}
+        for f in files:
+            by_label.setdefault(f["version"], []).append(f)
+
+        has_same_version_dup = any(len(v) >= 2 for v in by_label.values())
+        has_mixed = any(
+            any(x["is_lossless"] for x in v) and any(not x["is_lossless"] for x in v)
+            for v in by_label.values()
+            if len(v) >= 2
+        )
+        if has_mixed:
+            group_kind = "mixed"
+            kind_label = "无损与有损共存"
+        elif has_same_version_dup:
+            group_kind = "duplicate"
+            kind_label = "同版本重复文件"
+        else:
+            group_kind = "variants"
+            kind_label = "不同版本（Live/伴奏等）"
+
+        # Mark recommended keeper per same-version bucket; extras in same-version buckets are cleanable.
+        cleanable_paths = []
+        enriched = []
+        reclaimable = 0
+        for label, bucket in by_label.items():
+            bucket_sorted = sorted(
+                bucket,
+                key=lambda x: (not x["is_lossless"], -x["bitrate"], -x["size"], x["path"]),
+            )
+            for idx, entry in enumerate(bucket_sorted):
+                is_extra = len(bucket_sorted) >= 2 and idx > 0
+                if is_extra:
+                    cleanable_paths.append(entry["path"])
+                    reclaimable += entry["size"]
+                enriched.append(
+                    {
+                        **entry,
+                        "recommended": len(bucket_sorted) >= 2 and idx == 0,
+                        "cleanable": is_extra,
+                    }
+                )
+        enriched.sort(key=lambda x: (not x["recommended"], x["cleanable"], not x["is_lossless"], -x["size"]))
+
+        counts[group_kind] += 1
+        total_reclaimable += reclaimable
+
+        if kind != "all" and group_kind != kind:
+            continue
+        if keyword and not any(
+            keyword in normalize(f"{f['title']} {f['artist']} {f['album']} {f['version']} {f['path']}")
+            for f in enriched
+        ):
+            continue
+        items.append(
+            {
+                "title": enriched[0]["base_title"],
+                "artist": enriched[0]["artist"],
+                "kind": group_kind,
+                "kind_label": kind_label,
+                "count": len(enriched),
+                "reclaimable_bytes": reclaimable,
+                "cleanable_paths": cleanable_paths,
+                "files": enriched,
+            }
+        )
+
+    items.sort(key=lambda g: (-g["reclaimable_bytes"], g["kind"] == "variants", g["title"]))
+    total = len(items)
+    start = (page - 1) * size
+    return {
+        "items": items[start : start + size],
+        "total": total,
+        "page": page,
+        "size": size,
+        "summary": {
+            "total_groups": sum(counts.values()),
+            "mixed_groups": counts["mixed"],
+            "duplicate_groups": counts["duplicate"],
+            "variant_groups": counts["variants"],
+            "reclaimable_bytes": total_reclaimable,
+        },
+    }
+
+
+def trash_library_files(library, paths):
+    """Safely move duplicate audio files inside configured roots into <root>/.fnmusic-trash/."""
+    if not isinstance(paths, list) or not paths or len(paths) > 200:
+        raise ValueError("请选择 1 到 200 个待处理文件")
+    roots = [Path(r).resolve() for r in library.read()["directories"]]
+    if not roots or not library.database.exists():
+        raise ValueError("本地曲库索引尚未就绪")
+
+    db = library.connect()
+    moved = []
+    failed = []
+    freed_bytes = 0
+    try:
+        for raw in dict.fromkeys(str(p) for p in paths if isinstance(p, str) and p.strip()):
+            src = Path(raw)
+            if src.is_symlink():
+                failed.append({"path": raw, "error": "拒绝移动符号链接"})
+                continue
+            try:
+                resolved = src.resolve(strict=True)
+            except OSError:
+                failed.append({"path": raw, "error": "文件不存在或无法访问"})
+                continue
+            owner_root = next((r for r in roots if resolved.is_relative_to(r)), None)
+            if owner_root is None:
+                failed.append({"path": raw, "error": "文件不在已配置的本地曲库目录内"})
+                continue
+            rel = resolved.relative_to(owner_root)
+            if ".fnmusic-trash" in rel.parts:
+                failed.append({"path": raw, "error": "文件已在回收目录中"})
+                continue
+            indexed = db.execute("SELECT size FROM audio WHERE path=?", (str(resolved),)).fetchone()
+            if indexed is None:
+                indexed = db.execute("SELECT size FROM audio WHERE path=?", (raw,)).fetchone()
+            if indexed is None:
+                failed.append({"path": raw, "error": "文件不在扩展本地索引中，请先重新扫描"})
+                continue
+            if not resolved.is_file():
+                failed.append({"path": raw, "error": "目标不是普通文件"})
+                continue
+            dest = owner_root / ".fnmusic-trash" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                stamp = time.strftime("%Y%m%d%H%M%S")
+                dest = dest.with_name(f"{dest.stem}.{stamp}{dest.suffix}")
+            try:
+                size = resolved.stat().st_size
+                shutil.move(str(resolved), str(dest))
+                db.execute("DELETE FROM audio WHERE path=? OR path=?", (str(resolved), raw))
+                freed_bytes += size
+                moved.append({"from": raw, "to": str(dest), "size": size})
+            except OSError as exc:
+                failed.append({"path": raw, "error": f"移动失败：{exc.strerror or exc}"})
+        db.commit()
+    finally:
+        db.close()
+    return {
+        "moved": moved,
+        "failed": failed,
+        "moved_count": len(moved),
+        "freed_bytes": freed_bytes,
     }

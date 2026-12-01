@@ -330,6 +330,15 @@ input[type=checkbox] { width: 18px; height: 18px; flex-shrink: 0; accent-color: 
 .dup-files { margin-top: 6px; padding-left: 12px; border-left: 2px solid var(--line); font-size: 12px; color: var(--muted); display: grid; gap: 4px; }
 .gap-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; border-top: 1px solid #e7eae2; font-size: 13px; }
 .gap-row:first-child { border-top: 0; padding-top: 0; }
+.batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 16px; margin: 12px 0; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; }
+.upgrade-head-left { display: flex; align-items: flex-start; gap: 12px; flex: 1; min-width: 0; }
+.upgrade-head-left input[type=checkbox] { margin-top: 3px; }
+.dup-file-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid #eceee7; }
+.dup-file-row:first-child { border-top: 0; }
+.dup-file-info { min-width: 0; flex: 1; }
+.dup-file-info strong { display: block; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.dup-file-info small { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+button.small-btn { min-height: 34px; padding: 6px 12px; font-size: 12px; }
 @media (max-width: 900px) {
   .insight-two-col { grid-template-columns: 1fr; }
 }
