@@ -3,8 +3,9 @@ name: Build fnOS FPK
 on:
   push:
     branches: [main]
-    paths:
-      - fnmusic/__init__.py
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
   workflow_dispatch:
     inputs:
       publish:
@@ -25,36 +26,28 @@ jobs:
     if: github.event_name == 'push' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: write
     outputs:
-      changed: ${{ steps.compare.outputs.changed }}
+      should_build: ${{ steps.compare.outputs.should_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out the version before the push
-        if: ${{ !github.event.created }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.before }}
-          path: version-before
-          persist-credentials: false
-      - name: Compare application versions
+      - name: Check whether current version is unpublished
         id: compare
         shell: bash
         env:
-          BRANCH_CREATED: ${{ github.event.created }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          current=$(python3 -c 'from fnmusic import __version__; print(__version__)')
-          previous=
-          if [[ "$BRANCH_CREATED" != true ]]; then
-            previous=$(cd version-before && python3 -c 'from fnmusic import __version__; print(__version__)')
-          fi
-          if [[ "$current" == "$previous" ]]; then
-            echo "Version $current is unchanged."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+          current=$(python3 -c 'from fnmusic import __version__; import re; assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", __version__); print(__version__)')
+          tag="v$current"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Version changed from ${previous:-none} to $current."
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Release $tag is not published yet; triggering build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
   build:
@@ -62,7 +55,7 @@ jobs:
     if: >-
       ${{ !cancelled() && (
         github.event_name == 'workflow_dispatch' ||
-        (needs.check-version.result == 'success' && needs.check-version.outputs.changed == 'true')
+        (needs.check-version.result == 'success' && needs.check-version.outputs.should_build == 'true')
       ) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
