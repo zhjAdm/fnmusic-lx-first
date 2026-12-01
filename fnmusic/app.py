@@ -13,7 +13,7 @@ from .config import Config
 from .health import SourceHealth
 from .jobs import Jobs
 from .lx import LX
-from .lyrics import LyricsService, _has_lyrics, format_lyrics
+from .lyrics import LyricsService, _has_lyrics, _has_timed_lyrics, format_lyrics
 from .media import Media
 from .models import to_official
 from .official import Official, forward_headers, session_key
@@ -535,14 +535,32 @@ def create_app(
             except ValueError:
                 payload = None
             if upstream.status_code == 200 and _has_lyrics(payload):
-                data = payload.get("data") if isinstance(payload, dict) else None
-                if isinstance(data, dict) and (data.get("tlyric") or data.get("rlyric")):
-                    formatted = format_lyrics(
-                        data,
-                        bilingual_mode=prefs["bilingual_mode"],
-                        include_romaji=prefs["include_romaji"],
+                if _has_timed_lyrics(payload) or not prefs["complete_local"]:
+                    data = payload.get("data") if isinstance(payload, dict) else None
+                    if isinstance(data, dict) and (data.get("tlyric") or data.get("rlyric")):
+                        formatted = format_lyrics(
+                            data,
+                            bilingual_mode=prefs["bilingual_mode"],
+                            include_romaji=prefs["include_romaji"],
+                        )
+                        return envelope({**data, **formatted})
+                    return JSONResponse(payload, status_code=upstream.status_code)
+                upgraded = await app.state.lyrics.lookup_local(
+                    guid,
+                    native_track(guid, request),
+                    app.state.lx,
+                    app.state.official,
+                    request.headers,
+                    require_timed=True,
+                )
+                if upgraded:
+                    event(
+                        config.data_dir,
+                        "proxy",
+                        "lyrics.local_completed",
+                        task=guid,
                     )
-                    return envelope({**data, **formatted})
+                    return envelope(upgraded)
                 return JSONResponse(payload, status_code=upstream.status_code)
             if prefs["complete_local"]:
                 completed = await app.state.lyrics.lookup_local(

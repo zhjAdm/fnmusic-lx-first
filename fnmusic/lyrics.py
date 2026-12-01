@@ -108,15 +108,24 @@ def format_lyrics(data, *, bilingual_mode="merge", include_romaji=False):
     }
 
 
-def _has_lyrics(payload):
+def _extract_lyric_text(payload):
     if not isinstance(payload, dict):
-        return False
+        return ""
     data = payload.get("data") if "data" in payload else payload
     if isinstance(data, str):
-        return bool(data.strip())
+        return data.strip()
     if isinstance(data, dict):
-        return bool(str(data.get("lyric") or data.get("lyrics") or "").strip())
-    return False
+        return str(data.get("lyric") or data.get("lyrics") or "").strip()
+    return ""
+
+
+def _has_lyrics(payload):
+    return bool(_extract_lyric_text(payload))
+
+
+def _has_timed_lyrics(payload):
+    text = _extract_lyric_text(payload)
+    return bool(text and TIMESTAMP.search(text))
 
 
 def _match_candidate(raw, title, artist, duration_ms=0):
@@ -213,15 +222,17 @@ class LyricsService:
         )
         return {"guid": guid, **formatted}
 
-    async def lookup_local(self, guid, info, lx, official=None, headers=None):
-        """Find online lyrics for a local track that has no local lyrics."""
+    async def lookup_local(self, guid, info, lx, official=None, headers=None, *, require_timed=False):
+        """Find online lyrics for a local track that has no lyrics or lacks LRC timestamps."""
         prefs = self.settings()
         if not prefs["complete_local"]:
             return None
         now = time.monotonic()
         cached = self.cache.get(guid)
         if cached and cached[0] > now:
-            return cached[1]
+            if not require_timed or TIMESTAMP.search(cached[1]["lyric"]):
+                return cached[1]
+            return None
         title = str((info or {}).get("title") or "").strip()
         artist = str((info or {}).get("artist") or "").strip()
         duration = int((info or {}).get("duration") or 0)
@@ -260,9 +271,13 @@ class LyricsService:
             except (httpx.HTTPError, ValueError):
                 continue
             formatted = self.format_online(guid, data)
-            if formatted["lyric"].strip():
-                if len(self.cache) >= CACHE_MAX:
-                    self.cache.pop(next(iter(self.cache)))
-                self.cache[guid] = (now + CACHE_TTL, formatted)
-                return formatted
+            lyric_text = formatted["lyric"].strip()
+            if not lyric_text:
+                continue
+            if require_timed and not TIMESTAMP.search(lyric_text):
+                continue
+            if len(self.cache) >= CACHE_MAX:
+                self.cache.pop(next(iter(self.cache)))
+            self.cache[guid] = (now + CACHE_TTL, formatted)
+            return formatted
         return None

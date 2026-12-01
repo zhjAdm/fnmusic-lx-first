@@ -117,3 +117,59 @@ def test_app_completes_missing_local_lyrics_and_preserves_existing(tmp_path):
         resp2 = client.get("/music/api/v1/track/lyrics", params={"guid": "local-has"}, headers=headers)
         assert resp2.status_code == 200
         assert resp2.json()["data"]["lyric"] == "[00:01.00]Local lyric"
+
+
+def test_app_upgrades_untimed_local_lyrics_and_falls_back_if_online_untimed(tmp_path):
+    def official_handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/music/api/v1/user/me":
+            return httpx.Response(200, json={"code": 0, "data": {"guid": "u1"}})
+        if path == "/music/api/v1/track/lyrics":
+            guid = request.url.params.get("guid")
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"guid": guid, "lyric": "纯文本歌词\n没有时间轴"}},
+            )
+        if path == "/music/api/v1/track/metadata":
+            guid = request.url.params.get("guid")
+            title = "TimedOnline" if guid == "untimed-upgrade" else "UntimedOnline"
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {"guid": guid, "title": title, "artists": [{"name": "歌手"}], "duration": 200000},
+                },
+            )
+        return httpx.Response(404)
+
+    def lx_handler(request: httpx.Request):
+        if request.url.path == "/api/music/search":
+            keyword = request.url.params.get("name", "")
+            title = "TimedOnline" if "TimedOnline" in keyword else "UntimedOnline"
+            return httpx.Response(
+                200,
+                json=[{"name": title, "singer": "歌手", "albumName": "A", "interval": "03:20", "hash": title, "source": "kg"}],
+            )
+        if request.url.path == "/api/music/lyric":
+            song_info = request.read().decode()
+            if "TimedOnline" in song_info:
+                return httpx.Response(200, json={"lyric": "[00:02.00]可滚动在线歌词", "tlyric": "[00:02.00]翻译"})
+            return httpx.Response(200, json={"lyric": "在线也是纯文本没有时间轴"})
+        return httpx.Response(404)
+
+    config = Config(data_dir=tmp_path, lx_password="pw", platforms=["kg"])
+    oc = httpx.AsyncClient(transport=httpx.MockTransport(official_handler), base_url="http://official")
+    lc = httpx.AsyncClient(transport=httpx.MockTransport(lx_handler), base_url="http://lx")
+    app = create_app(config, official_client=oc, lx_client=lc, worker=False)
+    headers = {"cookie": "session=ok"}
+
+    with TestClient(app) as client:
+        # Local untimed lyrics upgraded to online timed bilingual lyrics.
+        r1 = client.get("/music/api/v1/track/lyrics", params={"guid": "untimed-upgrade"}, headers=headers)
+        assert r1.status_code == 200
+        assert "[00:02.00]可滚动在线歌词\n[00:02.00]翻译" in r1.json()["data"]["lyric"]
+
+        # When online also lacks timestamps, fall back and keep local plain-text lyrics.
+        r2 = client.get("/music/api/v1/track/lyrics", params={"guid": "untimed-fallback"}, headers=headers)
+        assert r2.status_code == 200
+        assert r2.json()["data"]["lyric"] == "纯文本歌词\n没有时间轴"
