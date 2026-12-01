@@ -84,3 +84,10 @@ class History:
                 "SELECT title,artist,style,guid,first_at,last_at,count FROM playback "
                 "WHERE user=? ORDER BY last_at DESC", (user_key(user),),
             )]
+
+    def all_songs(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT user,title,artist,style,guid,first_at,last_at,count FROM playback "
+                "ORDER BY last_at DESC"
+            )]

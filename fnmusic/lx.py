@@ -4,6 +4,7 @@ import asyncio
 import anyio
 from pathlib import Path
 from itertools import zip_longest
+import time
 
 import httpx
 
@@ -13,9 +14,28 @@ from .ranking import quality_rank
 
 
 class LX:
-    def __init__(self, client, password, platforms):
+    def __init__(self, client, password, platforms, *, health=None):
         self.client, self.platforms = client, platforms
+        self.health = health
         self.client.headers["x-frontend-auth"] = password
+
+    def _record(self, source, op, started, ok, quality="", error=None):
+        if not self.health or not source:
+            return
+        try:
+            latency_ms = (time.monotonic() - started) * 1000
+            err = "" if error is None else f"{type(error).__name__}: {error}"
+            self.health.record(source, op, ok, latency_ms, quality=quality, error=err)
+        except Exception:
+            pass
+
+    def _route(self, platforms):
+        if not self.health:
+            return list(platforms), []
+        try:
+            return self.health.route(list(platforms))
+        except Exception:
+            return list(platforms), []
 
     async def call(self, method, path, **kwargs):
         response = await self.client.request(
@@ -26,33 +46,49 @@ class LX:
 
     async def search(self, keyword, page=1, limit=20):
         async def one(source):
-            data = await self.call(
-                "GET",
-                "/api/music/search",
-                params={
-                    "name": keyword,
-                    "source": source,
-                    "page": page,
-                    "pages": 1,
-                    "limit": limit,
-                },
-            )
-            if not isinstance(data, list):
-                raise ValueError("LX search protocol mismatch")
-            return [
-                dict(row, source=row.get("source") or source)
-                for row in data
-                if isinstance(row, dict)
-            ]
+            started = time.monotonic()
+            try:
+                data = await self.call(
+                    "GET",
+                    "/api/music/search",
+                    params={
+                        "name": keyword,
+                        "source": source,
+                        "page": page,
+                        "pages": 1,
+                        "limit": limit,
+                    },
+                )
+                if not isinstance(data, list):
+                    raise ValueError("LX search protocol mismatch")
+                rows = [
+                    dict(row, source=row.get("source") or source)
+                    for row in data
+                    if isinstance(row, dict)
+                ]
+                self._record(source, "search", started, True)
+                return rows
+            except Exception as exc:
+                self._record(source, "search", started, False, error=exc)
+                raise
 
+        primary, demoted = self._route(self.platforms)
         groups = await asyncio.gather(
-            *(one(p) for p in self.platforms), return_exceptions=True
+            *(one(p) for p in primary), return_exceptions=True
         )
         successes = [g for g in groups if isinstance(g, list)]
+        rows = [row for group in successes for row in group]
+        if demoted and not rows:
+            fallback_groups = await asyncio.gather(
+                *(one(p) for p in demoted), return_exceptions=True
+            )
+            groups = list(groups) + list(fallback_groups)
+            successes = [g for g in groups if isinstance(g, list)]
+            rows = [row for group in successes for row in group]
         if not successes:
             cause = next((item for item in groups if isinstance(item, Exception)), None)
             raise RuntimeError("LX search unavailable") from cause
-        return [row for group in successes for row in group][:limit]
+        return rows[:limit]
 
     async def styles(self, styles, sources):
         """Discover other artists through platform genre playlists, ranked locally."""
@@ -104,22 +140,29 @@ class LX:
         return [r for batch in zip_longest(*groups) for r in batch if r is not None]
 
     async def resolve(self, raw, quality):
-        data = await self.call(
-            "POST",
-            "/api/music/url",
-            json={
-                "songInfo": raw,
-                "quality": quality,
-                "enableAutoSwitchApiSource": False,
-            },
-        )
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("url"), str)
-            or not data["url"]
-        ):
-            raise ValueError("LX did not return an audio URL")
-        return data
+        source = raw.get("source", "") if isinstance(raw, dict) else ""
+        started = time.monotonic()
+        try:
+            data = await self.call(
+                "POST",
+                "/api/music/url",
+                json={
+                    "songInfo": raw,
+                    "quality": quality,
+                    "enableAutoSwitchApiSource": False,
+                },
+            )
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("url"), str)
+                or not data["url"]
+            ):
+                raise ValueError("LX did not return an audio URL")
+            self._record(source, "resolve", started, True, quality=quality)
+            return data
+        except Exception as exc:
+            self._record(source, "resolve", started, False, quality=quality, error=exc)
+            raise
 
     async def qualities(self, source):
         data = await self.call("GET", "/api/custom-source/list")
@@ -184,31 +227,52 @@ class LX:
             raise
 
     async def lyric(self, raw):
-        return await self.call("POST", "/api/music/lyric", json={"songInfo": raw})
+        source = raw.get("source", "") if isinstance(raw, dict) else ""
+        started = time.monotonic()
+        try:
+            data = await self.call("POST", "/api/music/lyric", json={"songInfo": raw})
+            self._record(source, "lyric", started, True)
+            return data
+        except Exception as exc:
+            self._record(source, "lyric", started, False, error=exc)
+            raise
 
     async def playlist(self, source, identifier, page=1):
-        data = await self.call(
-            "GET",
-            "/api/music/songList/detail",
-            params={"source": source, "id": identifier, "page": page},
-        )
-        if not isinstance(data, dict) or not isinstance(data.get("list"), list):
-            raise ValueError("LX playlist protocol mismatch")
-        return data
+        started = time.monotonic()
+        try:
+            data = await self.call(
+                "GET",
+                "/api/music/songList/detail",
+                params={"source": source, "id": identifier, "page": page},
+            )
+            if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+                raise ValueError("LX playlist protocol mismatch")
+            self._record(source, "playlist", started, True)
+            return data
+        except Exception as exc:
+            self._record(source, "playlist", started, False, error=exc)
+            raise
 
     async def hot(self, source, board):
-        if not board:
+        started = time.monotonic()
+        try:
+            if not board:
+                data = await self.call(
+                    "GET", "/api/music/leaderboard/boards", params={"source": source}
+                )
+                boards = data if isinstance(data, list) else data.get("list", [])
+                if not boards:
+                    self._record(source, "hot", started, True)
+                    return []
+                board = boards[0].get("bangid") or boards[0].get("id")
             data = await self.call(
-                "GET", "/api/music/leaderboard/boards", params={"source": source}
+                "GET",
+                "/api/music/leaderboard/list",
+                params={"source": source, "bangid": board, "page": 1},
             )
-            boards = data if isinstance(data, list) else data.get("list", [])
-            if not boards:
-                return []
-            board = boards[0].get("bangid") or boards[0].get("id")
-        data = await self.call(
-            "GET",
-            "/api/music/leaderboard/list",
-            params={"source": source, "bangid": board, "page": 1},
-        )
-        rows = data if isinstance(data, list) else data.get("list", [])
-        return [dict(row, source=row.get("source") or source) for row in rows]
+            rows = data if isinstance(data, list) else data.get("list", [])
+            self._record(source, "hot", started, True)
+            return [dict(row, source=row.get("source") or source) for row in rows]
+        except Exception as exc:
+            self._record(source, "hot", started, False, error=exc)
+            raise

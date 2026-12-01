@@ -100,6 +100,9 @@ def metadata(path):
         or before.st_mtime_ns != after.st_mtime_ns
     ):
         return None
+    bitrate_raw = getattr(audio.info, "bitrate", 0) or 0
+    bitrate = round(float(bitrate_raw) / 1000) if bitrate_raw > 0 else 0
+    sample_rate = int(getattr(audio.info, "sample_rate", 0) or 0)
     return {
         "path": str(path),
         "title": tag("title", "TIT2") or path.stem,
@@ -107,6 +110,8 @@ def metadata(path):
         "album": tag("album", "TALB"),
         "genre": tag("genre", "TCON"),
         "duration": round(float(getattr(audio.info, "length", 0)) * 1000),
+        "bitrate": bitrate,
+        "sample_rate": sample_rate,
         "size": after.st_size,
         "mtime_ns": after.st_mtime_ns,
     }
@@ -207,6 +212,10 @@ class Library:
             columns = {row[1] for row in db.execute("PRAGMA table_info(audio)")}
             if "genre" not in columns:
                 db.execute("ALTER TABLE audio ADD COLUMN genre TEXT DEFAULT NULL")
+            if "bitrate" not in columns:
+                db.execute("ALTER TABLE audio ADD COLUMN bitrate INTEGER DEFAULT NULL")
+            if "sample_rate" not in columns:
+                db.execute("ALTER TABLE audio ADD COLUMN sample_rate INTEGER DEFAULT NULL")
         except BaseException:
             db.close()
             raise
@@ -214,7 +223,7 @@ class Library:
 
     def store_metadata(self, db, row, root, run):
         db.execute(
-            "INSERT OR REPLACE INTO audio(path,root,title,artist,album,duration,size,mtime_ns,seen,genre) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO audio(path,root,title,artist,album,duration,size,mtime_ns,seen,genre,bitrate,sample_rate) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 row["path"],
                 root,
@@ -226,6 +235,8 @@ class Library:
                 row["mtime_ns"],
                 run,
                 row.get("genre", ""),
+                row.get("bitrate", 0),
+                row.get("sample_rate", 0),
             ),
         )
 
@@ -275,6 +286,7 @@ class Library:
                         if (
                             previous
                             and previous["genre"] is not None
+                            and previous["bitrate"] is not None
                             and previous["size"] == info.st_size
                             and previous["mtime_ns"] == info.st_mtime_ns
                         ):

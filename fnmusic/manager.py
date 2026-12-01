@@ -13,7 +13,17 @@ import uvicorn
 from .config import Config, load_env
 from . import __version__
 from .control import Settings, ProxyControl
+from .health import SourceHealth
+from .history import History
+from .insights import (
+    download_lossless,
+    library_health,
+    listening_profile,
+    probe_lossless,
+    quality_upgrade_radar,
+)
 from .lx import LX
+from .lyrics import LyricsService
 from .logs import event, collect, format_text
 import asyncio
 from .library import Library
@@ -27,11 +37,19 @@ STATIC = Path(__file__).parent / "static"
 BASE = "/app/fnmusic-lx-first"
 
 
-def create_manager(config, env_path, control=None, lx=None, validate_dir=None):
+def create_manager(config, env_path, control=None, lx=None, validate_dir=None, media_client=None):
     client = None
+    source_health = SourceHealth(config.data_dir)
+    lyrics_service = LyricsService(config.data_dir)
+    history = History(config.data_dir)
     if lx is None:
         client = httpx.AsyncClient(base_url=config.lx_url, timeout=30, trust_env=False)
-        lx = LX(client, config.lx_password, config.platforms)
+        lx = LX(client, config.lx_password, config.platforms, health=source_health)
+    download_client = media_client
+    owned_download_client = None
+    if download_client is None:
+        owned_download_client = httpx.AsyncClient(timeout=httpx.Timeout(30, read=60), trust_env=False)
+        download_client = owned_download_client
     kwargs = {"validate_dir": validate_dir} if validate_dir else {}
     settings = Settings(
         config, env_path, control or ProxyControl(config.data_dir), lx, **kwargs
@@ -91,12 +109,17 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None):
             recommendation_store.close()
             if client:
                 await client.aclose()
+            if owned_download_client:
+                await owned_download_client.aclose()
             event(config.data_dir, "manager", "service.stopped")
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.state.library = library
     app.state.updater = updater
+    app.state.source_health = source_health
+    app.state.lyrics = lyrics_service
+    app.state.history = history
 
     @app.middleware("http")
     async def administrator(request, call_next):
@@ -131,6 +154,11 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None):
             "/api/library/cancel": "library.cancel",
             "/api/recommendations/refresh": "recommendation.refresh",
             "/api/discovery": "discovery.save",
+            "/api/lyrics/settings": "lyrics.save",
+            "/api/health/sources/settings": "source_health.save",
+            "/api/health/sources/reset": "source_health.reset",
+            "/api/insights/upgrades/probe": "upgrade.probe",
+            "/api/insights/upgrades/download": "upgrade.download",
         }
         try:
             response = await call_next(request)
@@ -203,8 +231,14 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None):
     async def state():
         state = await settings.state()
         return JSONResponse(
-            {**state, "app_version": __version__, "recommendations": recommendation_state(),
-             "discovery": app.state.recommendations.discovery.settings()},
+            {
+                **state,
+                "app_version": __version__,
+                "recommendations": recommendation_state(),
+                "discovery": app.state.recommendations.discovery.settings(),
+                "lyrics": lyrics_service.settings(),
+                "source_routing": source_health.settings(),
+            },
             headers={"Cache-Control": "no-store"},
         )
 
@@ -236,6 +270,79 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None):
     async def library_versions(q: str = "", page: int = 1, size: int = 25):
         result = await asyncio.to_thread(radar, library, q, page, size)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/lyrics/settings")
+    async def lyrics_settings():
+        return JSONResponse(lyrics_service.settings(), headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/lyrics/settings")
+    async def save_lyrics_settings(request: Request):
+        data = await body(request)
+        return lyrics_service.save_settings(
+            data.get("complete_local"),
+            data.get("bilingual_mode"),
+            data.get("include_romaji", False),
+        )
+
+    @router.get("/api/health/sources")
+    async def health_sources(hours: int = 24):
+        if hours not in {1, 6, 24, 72}:
+            hours = 24
+        result = await asyncio.to_thread(source_health.summary, config.platforms, window_hours=hours)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/health/sources/settings")
+    async def save_health_settings(request: Request):
+        data = await body(request)
+        source_health.save_settings(data.get("auto_demote"))
+        return await asyncio.to_thread(source_health.summary, config.platforms)
+
+    @router.post("/api/health/sources/reset")
+    async def reset_health_sources(request: Request):
+        data = await body(request)
+        await asyncio.to_thread(source_health.reset, data.get("source"))
+        return await asyncio.to_thread(source_health.summary, config.platforms)
+
+    @router.get("/api/insights/profile")
+    async def insights_profile(days: int = 30):
+        result = await asyncio.to_thread(listening_profile, library, history, days)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/insights/health")
+    async def insights_health():
+        result = await asyncio.to_thread(library_health, library)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/insights/upgrades")
+    async def insights_upgrades(q: str = "", page: int = 1, size: int = 25, only_played: bool = False):
+        result = await asyncio.to_thread(
+            quality_upgrade_radar, library, history, q, page, size, only_played
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/insights/upgrades/probe")
+    async def insights_upgrades_probe(request: Request):
+        data = await body(request)
+        return await probe_lossless(
+            lx,
+            data.get("title"),
+            data.get("artist", ""),
+            int(data.get("duration") or 0),
+        )
+
+    @router.post("/api/insights/upgrades/download")
+    async def insights_upgrades_download(request: Request):
+        data = await body(request)
+        saved_dir = settings.read().get("download_dir") or ""
+        if not saved_dir:
+            raise LookupError("请先在「扩展设置」中配置下载目录")
+        return await download_lossless(
+            config,
+            lx,
+            download_client,
+            data.get("candidate"),
+            base_download_dir=saved_dir,
+        )
 
     @router.post("/api/recommendations/refresh")
     async def refresh_recommendations(request: Request):

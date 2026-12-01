@@ -10,11 +10,13 @@ from starlette.responses import FileResponse, JSONResponse
 
 from .audio import Audio
 from .config import Config
+from .health import SourceHealth
 from .jobs import Jobs
 from .lx import LX
+from .lyrics import LyricsService, _has_lyrics, format_lyrics
 from .media import Media
 from .models import to_official
-from .official import Official, session_key
+from .official import Official, forward_headers, session_key
 from .playlists import DISCOVERY_KINDS, Playlists
 from .store import Store
 from .streams import ClosingStream
@@ -53,10 +55,13 @@ def create_app(
             timeout=httpx.Timeout(30, read=45), trust_env=False
         )
         official = Official(oc, config)
-        lx = LX(lc, config.lx_password, config.platforms)
+        health = SourceHealth(config.data_dir)
+        lx = LX(lc, config.lx_password, config.platforms, health=health)
         app.state.store = store
         app.state.official = official
+        app.state.health = health
         app.state.lx = lx
+        app.state.lyrics = LyricsService(config.data_dir)
         app.state.media = Media(mc, lx, official, store, config)
         app.state.transcode = Transcode(app.state.media, config)
         app.state.playlists = Playlists(store, lx, config)
@@ -508,21 +513,64 @@ def create_app(
     @app.get(PREFIX + "track/lyrics/{subpath:path}")
     @app.get(PREFIX + "detail/lyrics/{subpath:path}")
     async def lyrics(request: Request):
-        item = track(guid_of(request))
+        guid = guid_of(request)
+        item = track(guid)
         if not item:
-            return await forward(request)
+            prefs = app.state.lyrics.settings()
+            if not prefs["complete_local"] and prefs["bilingual_mode"] == "separate":
+                return await forward(request)
+            path = request.url.path + ("?" + request.url.query if request.url.query else "")
+            try:
+                upstream = await app.state.official.client.request(
+                    "GET",
+                    path,
+                    headers=forward_headers(request.headers),
+                    extensions={"fnmusic_upstream": "official"},
+                )
+            except httpx.HTTPError:
+                return await forward(request)
+            payload = None
+            try:
+                payload = upstream.json()
+            except ValueError:
+                payload = None
+            if upstream.status_code == 200 and _has_lyrics(payload):
+                data = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(data, dict) and (data.get("tlyric") or data.get("rlyric")):
+                    formatted = format_lyrics(
+                        data,
+                        bilingual_mode=prefs["bilingual_mode"],
+                        include_romaji=prefs["include_romaji"],
+                    )
+                    return envelope({**data, **formatted})
+                return JSONResponse(payload, status_code=upstream.status_code)
+            if prefs["complete_local"]:
+                completed = await app.state.lyrics.lookup_local(
+                    guid,
+                    native_track(guid, request),
+                    app.state.lx,
+                    app.state.official,
+                    request.headers,
+                )
+                if completed:
+                    event(
+                        config.data_dir,
+                        "proxy",
+                        "lyrics.local_completed",
+                        task=guid,
+                    )
+                    return envelope(completed)
+            if payload is not None:
+                return JSONResponse(payload, status_code=upstream.status_code)
+            from starlette.responses import Response
+            return Response(
+                content=upstream.content,
+                status_code=upstream.status_code,
+                media_type=upstream.headers.get("content-type"),
+            )
         await identity(request)
         data = await app.state.lx.lyric(item["raw"])
-        if isinstance(data, dict) and isinstance(data.get("promise"), dict):
-            data = data["promise"]
-        return envelope(
-            {
-                "guid": item["guid"],
-                "lyric": data.get("lyric", ""),
-                "tlyric": data.get("tlyric", ""),
-                "rlyric": data.get("rlyric", ""),
-            }
-        )
+        return envelope(app.state.lyrics.format_online(item["guid"], data))
 
     @app.api_route(PREFIX + "track/transcode", methods=["GET", "POST"])
     @app.api_route(PREFIX + "track/transcode/heartbeat", methods=["GET", "POST"])
