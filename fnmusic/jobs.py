@@ -177,15 +177,34 @@ class Jobs:
         async with self.file_locks[recording_key(track)]:
             if not self.store.is_liked(user, guid):
                 return
-            await self.library.ensure_scanned()
-            local = await asyncio.to_thread(self.library.find_duplicate, track)
+            local = None
+            roots = None
+            organized_only = False
+            existing = None
+            need_scan = True
+            if waiting:
+                local = await asyncio.to_thread(self.library.find_duplicate, track)
+                if local:
+                    need_scan = False
+                else:
+                    roots = [Path(root).resolve() for root in self.library.read()["directories"]]
+                    organized_only = bool(roots) and not any(
+                        self.config.download_dir.resolve().is_relative_to(root) for root in roots
+                    )
+                    existing = self.store.file(guid) or self.store.recording_file(track)
+                    if not organized_only and existing:
+                        need_scan = False
+            if need_scan:
+                await self.library.ensure_scanned()
+                local = await asyncio.to_thread(self.library.find_duplicate, track)
             if not self.store.is_liked(user, guid):
                 return
-            roots = [Path(root).resolve() for root in self.library.read()["directories"]]
-            organized_only = bool(roots) and not any(
-                self.config.download_dir.resolve().is_relative_to(root) for root in roots
-            )
-            existing = self.store.file(guid) or self.store.recording_file(track)
+            if roots is None:
+                roots = [Path(root).resolve() for root in self.library.read()["directories"]]
+                organized_only = bool(roots) and not any(
+                    self.config.download_dir.resolve().is_relative_to(root) for root in roots
+                )
+                existing = self.store.file(guid) or self.store.recording_file(track)
             if local:
                 indexed = True
                 path = local["path"]

@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from starlette.responses import Response
 
 from .models import normalize
+from .lyrics import _artist_tokens
 from .streams import ClosingStream
 from .logs import event
 
@@ -147,12 +148,21 @@ class Official:
 
     async def find_local(self, track, headers, path=None):
         data = await self.search(track["title"], headers)
-        for row in data.get("list", []):
+        rows = data.get("list", [])
+        if path is not None:
+            target_path = str(path)
+            for row in rows:
+                if row.get("audioSpec", {}).get("path") == target_path:
+                    return row
+        for row in rows:
             if normalize(row.get("title")) != normalize(track["title"]):
                 continue
             artists = "、".join(a.get("name", "") for a in row.get("artists", []))
             if normalize(artists) != normalize(track["artist"]):
-                continue
+                left = set(_artist_tokens(artists))
+                right = set(_artist_tokens(track["artist"]))
+                if not left or left != right:
+                    continue
             if path is not None:
                 if row.get("audioSpec", {}).get("path") != str(path):
                     continue

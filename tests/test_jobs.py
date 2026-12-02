@@ -411,3 +411,72 @@ async def test_missing_download_is_diagnosed_without_hiding_new_download(tmp_pat
     assert len(missing) == 1 and missing[0]['state'] == 'missing_or_empty'
     assert 'path' not in missing[0]
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_waiting_scan_does_not_repeat_local_library_scan(tmp_path):
+    store = Store(tmp_path / 'state.db')
+    track = store.save_track(RAW)
+    store.like('a', track['guid'])
+    config = Config(data_dir=tmp_path / 'data', download_dir=tmp_path / 'music')
+    path = tmp_path / 'music' / 'song.flac'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'audio')
+    scans = 0
+
+    class CountingIndex:
+        def read(self):
+            return {"directories": [str(tmp_path / 'music')]}
+
+        async def ensure_scanned(self):
+            nonlocal scans
+            scans += 1
+
+        def find_duplicate(self, track):
+            return {'path': str(path)}
+
+    jobs = Jobs(store, FakeLX(), Download(tmp_path), Official(), config)
+    jobs.library = CountingIndex()
+    await jobs.run_once('a', {})
+    assert scans == 1
+    assert store.jobs('a')[0]['state'] == 'waiting_scan'
+
+    for _ in range(4):
+        store.update_job('a', track['guid'], next_at=0)
+        await jobs.run_once('a', {})
+    assert scans == 1
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_official_find_local_matches_exact_path_and_multi_artist():
+    from fnmusic.official import Official as RealOfficial
+
+    rows = [
+        {
+            "guid": "official-1",
+            "title": "下完这场雨 (Live)",
+            "artists": [{"name": "王赫野"}, {"name": "杨坤"}],
+            "album": {"name": "Live"},
+            "duration": 250000,
+            "audioSpec": {"path": "/vol1/music/rain.flac"},
+        }
+    ]
+
+    def handler(req):
+        return httpx.Response(200, json={"code": 0, "data": {"list": rows}})
+
+    track = {
+        "title": "下完这场雨 (Live)",
+        "artist": "杨坤、王赫野",
+        "album": "Live",
+        "duration": 250000,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://official"
+    ) as client:
+        api = RealOfficial(client, Config())
+        matched_path = await api.find_local(track, {"cookie": "ok"}, path="/vol1/music/rain.flac")
+        assert matched_path and matched_path["guid"] == "official-1"
+        matched_meta = await api.find_local(track, {"cookie": "ok"})
+        assert matched_meta and matched_meta["guid"] == "official-1"
