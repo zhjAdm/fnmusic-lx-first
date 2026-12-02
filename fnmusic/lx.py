@@ -44,7 +44,8 @@ class LX:
         response.raise_for_status()
         return response.json()
 
-    async def search(self, keyword, page=1, limit=20):
+    async def search(self, keyword, page=1, limit=20, *, exclude_sources=None):
+        excluded = set(exclude_sources or ())
         async def one(source):
             started = time.monotonic()
             try:
@@ -72,7 +73,10 @@ class LX:
                 self._record(source, "search", started, False, error=exc)
                 raise
 
-        primary, demoted = self._route(self.platforms)
+        platforms = [p for p in self.platforms if p not in excluded]
+        if not platforms:
+            return []
+        primary, demoted = self._route(platforms)
         groups = await asyncio.gather(
             *(one(p) for p in primary), return_exceptions=True
         )

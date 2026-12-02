@@ -17,8 +17,13 @@ from starlette.responses import RedirectResponse, Response
 from .streams import ClosingStream
 from .models import QUALITIES, quality_order
 from .logs import event
+from .lyrics import _match_candidate
 
 BINDING_TTL = 1800
+DEFAULT_MEDIA_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 STREAM_CACHE_MAX_FILES = 4
 STREAM_CACHE_MAX_BYTES = 80 * 1024 * 1024
 STREAM_CACHE_MAX_SINGLE = 32 * 1024 * 1024
@@ -75,6 +80,8 @@ async def open_media(client, method, url, headers=None):
         for k, v in (headers or {}).items()
         if k.lower() in {"range", "user-agent", "referer", "origin", "accept"}
     }
+    if not any(k.lower() == "user-agent" for k in safe):
+        safe["user-agent"] = DEFAULT_MEDIA_UA
     safe["accept-encoding"] = "identity"
     for _ in range(6):
         await public_url(url)
@@ -353,7 +360,9 @@ class Media:
                 # Upstream signed URL may have expired; re-resolve the same quality
                 # and verify total byte length before allowing seamless resume.
                 try:
-                    fresh = await self.lx.resolve(track["raw"], quality)
+                    fresh = await self.lx.resolve(
+                        target.get("fnmusic_raw") or track["raw"], quality
+                    )
                     result = await self.deliver(
                         fresh, range_header, head, force_proxy=True
                     )
@@ -365,15 +374,14 @@ class Media:
                     if hasattr(result, "aclose"):
                         await result.aclose()
                     raise HTTPException(409, "播放资源已变化，请重新播放")
-                self.remember(
-                    user,
-                    track["guid"],
-                    {
-                        **fresh,
-                        "fnmusic_quality": quality,
-                        "fnmusic_total_bytes": actual_total or expected_total,
-                    },
-                )
+                remembered = {
+                    **fresh,
+                    "fnmusic_quality": quality,
+                    "fnmusic_total_bytes": actual_total or expected_total,
+                }
+                if "fnmusic_raw" in target:
+                    remembered["fnmusic_raw"] = target["fnmusic_raw"]
+                self.remember(user, track["guid"], remembered)
             result.fnmusic_mode = "direct" if result.status_code == 302 else "proxy"
             result.fnmusic_quality = quality
             return result
@@ -404,52 +412,99 @@ class Media:
                     error=exc,
                     task=track["guid"],
                 )
+        result, online_error = await self._try_online_candidate(
+            track,
+            track,
+            user,
+            range_header,
+            head,
+            force_proxy=force_proxy,
+        )
+        if result is not None:
+            return result
+        if online_error is not None:
+            last_error = online_error
+        fallback = await self._fallback_other_platforms(
+            track,
+            user,
+            range_header,
+            head,
+            force_proxy=force_proxy,
+        )
+        if fallback is not None:
+            return fallback
+        raise HTTPException(502, "在线音源和本地曲库均无可用资源") from last_error
+
+    async def _try_online_candidate(
+        self,
+        primary_track,
+        candidate,
+        user,
+        range_header,
+        head,
+        *,
+        force_proxy=False,
+    ):
+        last_error = None
+        source = candidate.get("source", "")
+        is_fallback = candidate is not primary_track
         try:
-            qualities = await self.lx.qualities(track["source"])
+            qualities = await self.lx.qualities(source)
             floor = QUALITIES.index(self.config.play_quality)
             qualities = [
                 q for q in quality_order(qualities) if QUALITIES.index(q) >= floor
             ]
             for quality in qualities:
+                cache_guid = candidate["guid"] if is_fallback else primary_track["guid"]
                 cached = (
-                    self._try_cache(track["guid"], quality, range_header, head)
+                    self._try_cache(cache_guid, quality, range_header, head)
                     if (force_proxy or self.config.play_mode == "proxy")
                     else None
                 )
                 if cached is not None:
-                    self.remember(
-                        user,
-                        track["guid"],
-                        {"url": "", "fnmusic_quality": quality, "fnmusic_total_bytes": _response_total_bytes(cached.status_code, cached.headers)},
-                    )
+                    binding = {
+                        "url": "",
+                        "fnmusic_quality": quality,
+                        "fnmusic_total_bytes": _response_total_bytes(
+                            cached.status_code, cached.headers
+                        ),
+                    }
+                    if is_fallback:
+                        binding["fnmusic_raw"] = candidate["raw"]
+                    self.remember(user, primary_track["guid"], binding)
                     cached.fnmusic_mode = "proxy"
                     cached.fnmusic_quality = quality
-                    return cached
+                    return cached, None
                 try:
-                    target = await self.lx.resolve(track["raw"], quality)
+                    target = await self.lx.resolve(candidate["raw"], quality)
                     sink = (
-                        _CacheSink(self, self._cache_key(track["guid"], quality))
+                        _CacheSink(self, self._cache_key(cache_guid, quality))
                         if (force_proxy or self.config.play_mode == "proxy")
                         else None
                     )
                     result = await self.deliver(
-                        target, range_header, head, force_proxy=force_proxy, cache_sink=sink
+                        target,
+                        range_header,
+                        head,
+                        force_proxy=force_proxy,
+                        cache_sink=sink,
                     )
-                    total_bytes = _response_total_bytes(result.status_code, result.headers)
-                    self.remember(
-                        user,
-                        track["guid"],
-                        {
-                            **target,
-                            "fnmusic_quality": quality,
-                            "fnmusic_total_bytes": total_bytes,
-                        },
+                    total_bytes = _response_total_bytes(
+                        result.status_code, result.headers
                     )
+                    binding = {
+                        **target,
+                        "fnmusic_quality": quality,
+                        "fnmusic_total_bytes": total_bytes,
+                    }
+                    if is_fallback:
+                        binding["fnmusic_raw"] = candidate["raw"]
+                    self.remember(user, primary_track["guid"], binding)
                     result.fnmusic_mode = (
                         "direct" if result.status_code == 302 else "proxy"
                     )
                     result.fnmusic_quality = quality
-                    return result
+                    return result, None
                 except (
                     httpx.HTTPError,
                     ValueError,
@@ -457,15 +512,28 @@ class Media:
                     StopAsyncIteration,
                 ) as exc:
                     last_error = exc
+                    health = getattr(self.lx, "health", None)
+                    if health and source:
+                        try:
+                            health.record(
+                                source,
+                                "resolve",
+                                False,
+                                0,
+                                quality=quality,
+                                error=f"{type(exc).__name__}: {getattr(exc, 'reason', '')}",
+                            )
+                        except Exception:
+                            pass
                     event(
                         self.config.data_dir,
                         "proxy",
                         "play.quality_failed",
                         level="WARNING",
                         error=exc,
-                        task=track["guid"],
+                        task=primary_track["guid"],
                         quality=quality,
-                        source=track.get("source", ""),
+                        source=source,
                     )
                     continue
         except (httpx.HTTPError, ValueError, OSError, RuntimeError) as exc:
@@ -476,10 +544,72 @@ class Media:
                 "play.source_failed",
                 level="WARNING",
                 error=exc,
-                task=track["guid"],
-                source=track.get("source", ""),
+                task=primary_track["guid"],
+                source=source,
             )
-        raise HTTPException(502, "在线音源和本地曲库均无可用资源") from last_error
+        return None, last_error
+
+    async def _fallback_other_platforms(
+        self, track, user, range_header, head, *, force_proxy=False
+    ):
+        if not hasattr(self.lx, "search"):
+            return None
+        title = str(track.get("title") or "").strip()
+        artist = str(track.get("artist") or "").strip()
+        if not title or title == "未知歌曲":
+            return None
+        keyword = f"{title} {artist}".strip() if artist and artist != "未知歌手" else title
+        failed_source = str(track.get("source") or "")
+        try:
+            raws = await self.lx.search(
+                keyword,
+                1,
+                16,
+                exclude_sources={failed_source} if failed_source else None,
+            )
+        except (httpx.HTTPError, ValueError, RuntimeError, TypeError):
+            return None
+        duration = int(track.get("duration") or 0)
+        scored = []
+        for raw in raws:
+            if not isinstance(raw, dict):
+                continue
+            if failed_source and raw.get("source") == failed_source:
+                continue
+            matched = _match_candidate(raw, title, artist, duration)
+            if matched is not None:
+                scored.append(matched)
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        chosen = []
+        seen_sources = set()
+        for _score, candidate in scored:
+            src = candidate.get("source", "")
+            if not src or src in seen_sources:
+                continue
+            seen_sources.add(src)
+            chosen.append(candidate)
+            if len(chosen) >= 3:
+                break
+        for candidate in chosen:
+            result, _err = await self._try_online_candidate(
+                track,
+                candidate,
+                user,
+                range_header,
+                head,
+                force_proxy=force_proxy,
+            )
+            if result is not None:
+                event(
+                    self.config.data_dir,
+                    "proxy",
+                    "play.platform_fallback",
+                    task=track["guid"],
+                    source=candidate.get("source", ""),
+                    quality=getattr(result, "fnmusic_quality", ""),
+                )
+                return result
+        return None
 
     async def deliver(self, target, range_header, head, *, force_proxy=False, cache_sink=None):
         url = target["url"]

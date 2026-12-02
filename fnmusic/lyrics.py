@@ -12,6 +12,9 @@ from .models import normalize, track_from_raw
 
 BILINGUAL_MODES = {"merge", "separate", "original"}
 TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
+LRC_META = re.compile(r"^\[[a-zA-Z]{2,8}:[^\]]*\]$")
+ARTIST_SPLIT = re.compile(r"(?:\s*(?:feat\.?|ft\.?|vs\.?)\s*|[、,，/&+·×;；]+)", re.IGNORECASE)
+GENERIC_ARTISTS = {"未知歌手", "群星", "unknown", "unknown artist", "various artists", "va"}
 CACHE_TTL = 1800
 CACHE_MAX = 512
 
@@ -109,13 +112,21 @@ def format_lyrics(data, *, bilingual_mode="merge", include_romaji=False):
 
 
 def _extract_lyric_text(payload):
+    if isinstance(payload, str):
+        return payload.strip()
     if not isinstance(payload, dict):
         return ""
     data = payload.get("data") if "data" in payload else payload
     if isinstance(data, str):
         return data.strip()
     if isinstance(data, dict):
-        return str(data.get("lyric") or data.get("lyrics") or "").strip()
+        return str(
+            data.get("lyric")
+            or data.get("lyrics")
+            or data.get("lrc")
+            or data.get("content")
+            or ""
+        ).strip()
     return ""
 
 
@@ -123,9 +134,49 @@ def _has_lyrics(payload):
     return bool(_extract_lyric_text(payload))
 
 
+def _is_scrolling_lrc(text):
+    text = str(text or "").strip()
+    if not text:
+        return False
+    timed_lines = 0
+    untimed_lines = 0
+    distinct_ms = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or LRC_META.fullmatch(line):
+            continue
+        matches = list(TIMESTAMP.finditer(line))
+        if matches:
+            timed_lines += 1
+            for match in matches:
+                minutes = int(match.group(1))
+                seconds = int(match.group(2))
+                frac = match.group(3) or "0"
+                ms = int(frac.ljust(3, "0")[:3])
+                distinct_ms.add((minutes * 60 + seconds) * 1000 + ms)
+        else:
+            untimed_lines += 1
+    total = timed_lines + untimed_lines
+    if timed_lines == 0 or not any(ms > 0 for ms in distinct_ms):
+        return False
+    if timed_lines * 2 < total:
+        return False
+    if total >= 3 and len(distinct_ms) < 2:
+        return False
+    return True
+
+
 def _has_timed_lyrics(payload):
-    text = _extract_lyric_text(payload)
-    return bool(text and TIMESTAMP.search(text))
+    return _is_scrolling_lrc(_extract_lyric_text(payload))
+
+
+def _artist_tokens(artist):
+    tokens = []
+    for part in ARTIST_SPLIT.split(str(artist or "")):
+        norm = normalize(part)
+        if norm and norm not in GENERIC_ARTISTS and norm not in tokens:
+            tokens.append(norm)
+    return tokens
 
 
 def _match_candidate(raw, title, artist, duration_ms=0):
@@ -142,10 +193,18 @@ def _match_candidate(raw, title, artist, duration_ms=0):
     score = 100 if item_title == norm_title else 60
     norm_artist = normalize(artist)
     item_artist = normalize(item["artist"])
-    if norm_artist and item_artist:
+    local_tokens = _artist_tokens(artist)
+    item_tokens = _artist_tokens(item["artist"])
+    if local_tokens and item_tokens:
         if item_artist == norm_artist:
             score += 60
-        elif norm_artist in item_artist or item_artist in norm_artist:
+        elif set(local_tokens) == set(item_tokens):
+            score += 55
+        elif any(
+            lt == it or lt in it or it in lt
+            for lt in local_tokens
+            for it in item_tokens
+        ):
             score += 35
         else:
             return None
@@ -230,7 +289,7 @@ class LyricsService:
         now = time.monotonic()
         cached = self.cache.get(guid)
         if cached and cached[0] > now:
-            if not require_timed or TIMESTAMP.search(cached[1]["lyric"]):
+            if not require_timed or _is_scrolling_lrc(cached[1]["lyric"]):
                 return cached[1]
             return None
         title = str((info or {}).get("title") or "").strip()
@@ -249,6 +308,10 @@ class LyricsService:
                         artist = "、".join(
                             str(a.get("name") or "") for a in artists if isinstance(a, dict)
                         ).strip() or artist
+                    elif isinstance(track_meta.get("artist"), str):
+                        artist = track_meta["artist"].strip() or artist
+                    elif isinstance(track_meta.get("singer"), str):
+                        artist = track_meta["singer"].strip() or artist
                     duration = int(track_meta.get("duration") or duration or 0)
             except (httpx.HTTPError, ValueError, Exception):
                 pass
@@ -265,7 +328,18 @@ class LyricsService:
             if matched is not None:
                 scored.append(matched)
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        for _score, candidate in scored[:3]:
+        ordered = []
+        seen_sources = set()
+        deferred = []
+        for pair in scored:
+            src = pair[1].get("source", "")
+            if src and src not in seen_sources:
+                seen_sources.add(src)
+                ordered.append(pair)
+            else:
+                deferred.append(pair)
+        ordered.extend(deferred)
+        for _score, candidate in ordered[:6]:
             try:
                 data = await lx.lyric(candidate["raw"])
             except (httpx.HTTPError, ValueError):
@@ -274,7 +348,7 @@ class LyricsService:
             lyric_text = formatted["lyric"].strip()
             if not lyric_text:
                 continue
-            if require_timed and not TIMESTAMP.search(lyric_text):
+            if require_timed and not _is_scrolling_lrc(lyric_text):
                 continue
             if len(self.cache) >= CACHE_MAX:
                 self.cache.pop(next(iter(self.cache)))

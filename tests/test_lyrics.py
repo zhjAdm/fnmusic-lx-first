@@ -173,3 +173,91 @@ def test_app_upgrades_untimed_local_lyrics_and_falls_back_if_online_untimed(tmp_
         r2 = client.get("/music/api/v1/track/lyrics", params={"guid": "untimed-fallback"}, headers=headers)
         assert r2.status_code == 200
         assert r2.json()["data"]["lyric"] == "纯文本歌词\n没有时间轴"
+
+
+def test_non_scrolling_fake_timestamps_multi_artist_and_cross_platform_upgrade(tmp_path):
+    from fnmusic.lyrics import _is_scrolling_lrc
+
+    assert not _is_scrolling_lrc("[00:00.00]茶花开了 - 王睿卓\n茶花开了\n春风吹过\n山谷回响")
+    assert not _is_scrolling_lrc("[00:00.00]第一句\n[00:00.00]第二句\n[00:00.00]第三句")
+    assert _is_scrolling_lrc("[00:05.00]第一句\n[00:10.00]第二句\n[00:15.00]第三句")
+
+    def official_handler(request: httpx.Request):
+        path = request.url.path
+        if path == "/music/api/v1/user/me":
+            return httpx.Response(200, json={"code": 0, "data": {"guid": "u1"}})
+        if path == "/music/api/v1/track/lyrics":
+            guid = request.url.params.get("guid")
+            if guid == "plain-text-lrc":
+                return httpx.Response(
+                    200,
+                    text="[00:00.00]茶花开了\n第一句歌词\n第二句歌词",
+                    headers={"content-type": "text/plain; charset=utf-8"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "guid": guid,
+                        "lyric": "[00:00.00]茶花开了\n第一句歌词\n第二句歌词\n第三句歌词",
+                    },
+                },
+            )
+        if path == "/music/api/v1/track/metadata":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "guid": request.url.params.get("guid"),
+                        "title": "茶花开了",
+                        "artists": [{"name": "歌手甲"}, {"name": "歌手乙"}],
+                        "duration": 210000,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    def lx_handler(request: httpx.Request):
+        if request.url.path == "/api/music/search":
+            src = request.url.params.get("source")
+            if src == "kg":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"name": "茶花开了", "singer": "歌手乙/歌手甲", "albumName": "A", "interval": "03:30", "hash": "kg-1", "source": "kg"},
+                        {"name": "茶花开了", "singer": "歌手乙/歌手甲", "albumName": "A", "interval": "03:30", "hash": "kg-2", "source": "kg"},
+                    ],
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {"name": "茶花开了", "singer": "歌手乙 / 歌手甲", "albumName": "A", "interval": "03:30", "songmid": "tx-1", "source": "tx"},
+                ],
+            )
+        if request.url.path == "/api/music/lyric":
+            body = request.read().decode()
+            if '"source": "kg"' in body or '"source":"kg"' in body:
+                # First platform only has non-scrolling [00:00.00] lyrics
+                return httpx.Response(200, json={"lyric": "[00:00.00]第一句\n[00:00.00]第二句"})
+            return httpx.Response(
+                200,
+                json={"lyric": "[00:05.00]茶花开了\n[00:12.00]春风吹过山坡\n[00:20.00]花香满山谷"},
+            )
+        return httpx.Response(404)
+
+    config = Config(data_dir=tmp_path, lx_password="pw", platforms=["kg", "tx"])
+    oc = httpx.AsyncClient(transport=httpx.MockTransport(official_handler), base_url="http://official")
+    lc = httpx.AsyncClient(transport=httpx.MockTransport(lx_handler), base_url="http://lx")
+    app = create_app(config, official_client=oc, lx_client=lc, worker=False)
+    headers = {"cookie": "session=ok"}
+
+    with TestClient(app) as client:
+        r = client.get("/music/api/v1/track/lyrics", params={"guid": "chahua-1"}, headers=headers)
+        assert r.status_code == 200
+        assert "[00:12.00]春风吹过山坡" in r.json()["data"]["lyric"]
+
+        r_raw = client.get("/music/api/v1/track/lyrics", params={"guid": "plain-text-lrc"}, headers=headers)
+        assert r_raw.status_code == 200
+        assert "[00:12.00]春风吹过山坡" in r_raw.text

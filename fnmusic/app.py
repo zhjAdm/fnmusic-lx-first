@@ -13,7 +13,13 @@ from .config import Config
 from .health import SourceHealth
 from .jobs import Jobs
 from .lx import LX
-from .lyrics import LyricsService, _has_lyrics, _has_timed_lyrics, format_lyrics
+from .lyrics import (
+    LyricsService,
+    _has_lyrics,
+    _has_timed_lyrics,
+    _is_scrolling_lrc,
+    format_lyrics,
+)
 from .media import Media
 from .models import to_official
 from .official import Official, forward_headers, session_key
@@ -556,6 +562,7 @@ def create_app(
 
     @app.get(PREFIX + "track/lyrics")
     @app.get(PREFIX + "track/lyrics/{subpath:path}")
+    @app.get(PREFIX + "detail/lyrics")
     @app.get(PREFIX + "detail/lyrics/{subpath:path}")
     async def lyrics(request: Request):
         guid = guid_of(request)
@@ -579,6 +586,40 @@ def create_app(
                 payload = upstream.json()
             except ValueError:
                 payload = None
+            from starlette.responses import Response
+            if payload is None and upstream.status_code == 200:
+                raw_text = upstream.text
+                if _is_scrolling_lrc(raw_text) or not prefs["complete_local"]:
+                    return Response(
+                        content=upstream.content,
+                        status_code=upstream.status_code,
+                        media_type=upstream.headers.get("content-type"),
+                    )
+                upgraded = await app.state.lyrics.lookup_local(
+                    guid,
+                    native_track(guid, request),
+                    app.state.lx,
+                    app.state.official,
+                    request.headers,
+                    require_timed=bool(raw_text.strip()),
+                )
+                if upgraded:
+                    event(
+                        config.data_dir,
+                        "proxy",
+                        "lyrics.local_completed",
+                        task=guid,
+                    )
+                    return Response(
+                        content=upgraded["lyric"].encode("utf-8"),
+                        status_code=200,
+                        media_type=upstream.headers.get("content-type") or "text/plain; charset=utf-8",
+                    )
+                return Response(
+                    content=upstream.content,
+                    status_code=upstream.status_code,
+                    media_type=upstream.headers.get("content-type"),
+                )
             if upstream.status_code == 200 and _has_lyrics(payload):
                 if _has_timed_lyrics(payload) or not prefs["complete_local"]:
                     data = payload.get("data") if isinstance(payload, dict) else None
@@ -605,6 +646,8 @@ def create_app(
                         "lyrics.local_completed",
                         task=guid,
                     )
+                    if isinstance(payload, dict) and isinstance(payload.get("data"), str):
+                        return envelope(upgraded["lyric"])
                     return envelope(upgraded)
                 return JSONResponse(payload, status_code=upstream.status_code)
             if prefs["complete_local"]:
@@ -622,10 +665,11 @@ def create_app(
                         "lyrics.local_completed",
                         task=guid,
                     )
+                    if isinstance(payload, dict) and isinstance(payload.get("data"), str):
+                        return envelope(completed["lyric"])
                     return envelope(completed)
             if payload is not None:
                 return JSONResponse(payload, status_code=upstream.status_code)
-            from starlette.responses import Response
             return Response(
                 content=upstream.content,
                 status_code=upstream.status_code,

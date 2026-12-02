@@ -312,3 +312,87 @@ async def test_final_play_failure_retains_safe_last_media_cause(tmp_path):
         assert detail['cause']['upstream'] == 'media'
         assert detail['cause']['reason'] == 'http_status'
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_open_media_sets_browser_user_agent_by_default():
+    from fnmusic.media import DEFAULT_MEDIA_UA, open_media
+
+    seen = []
+
+    def handler(req):
+        seen.append(req.headers.get("user-agent"))
+        return httpx.Response(200, content=b"audio", headers={"content-type": "audio/mpeg"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        r1 = await open_media(client, "GET", "https://93.184.216.34/a.mp3")
+        await r1.aclose()
+        r2 = await open_media(
+            client, "GET", "https://93.184.216.34/b.mp3", {"User-Agent": "CustomUA/1.0"}
+        )
+        await r2.aclose()
+    assert seen == [DEFAULT_MEDIA_UA, "CustomUA/1.0"]
+
+
+@pytest.mark.asyncio
+async def test_play_falls_back_to_other_platform_when_primary_returns_403(tmp_path):
+    store = Store(tmp_path / "s.db")
+    kw_raw = {
+        "name": "下完这场雨 (Live)",
+        "singer": "杨坤、王赫野",
+        "albumName": "Live",
+        "interval": "04:10",
+        "id": "kw-123",
+        "source": "kw",
+    }
+    track = store.save_track(kw_raw)
+    resolved_sources = []
+
+    class FallbackLX:
+        async def qualities(self, source):
+            return ["320k", "128k"]
+
+        async def search(self, keyword, page=1, limit=20, *, exclude_sources=None):
+            assert exclude_sources == {"kw"}
+            return [
+                {
+                    "name": "下完这场雨 (Live)",
+                    "singer": "王赫野/杨坤",
+                    "albumName": "Live",
+                    "interval": "04:10",
+                    "songmid": "tx-456",
+                    "source": "tx",
+                }
+            ]
+
+        async def resolve(self, raw, quality):
+            resolved_sources.append((raw["source"], quality))
+            if raw["source"] == "kw":
+                return {"url": "https://93.184.216.34/kw-403.mp3"}
+            return {"url": "https://93.184.216.34/tx-ok.mp3"}
+
+    def upstream(req):
+        if "kw-403" in str(req.url):
+            return httpx.Response(403)
+        return httpx.Response(
+            200,
+            content=b"tx-audio-bytes",
+            headers={"content-type": "audio/mpeg", "content-length": "14"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        media = Media(
+            client,
+            FallbackLX(),
+            None,
+            store,
+            Config(data_dir=tmp_path / "data", play_mode="proxy", play_quality="320k"),
+        )
+        res = await media.play(track, "u1", {}, None, False, force_proxy=True)
+        assert res.status_code == 200
+        body = b"".join([chunk async for chunk in res.body_iterator])
+        assert body == b"tx-audio-bytes"
+        assert resolved_sources == [("kw", "320k"), ("kw", "128k"), ("tx", "320k")]
+        assert media.bindings[("u1", track["guid"])][1]["fnmusic_raw"]["source"] == "tx"
+        media.close()
+    store.close()
