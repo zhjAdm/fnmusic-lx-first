@@ -116,17 +116,18 @@ def probe(call):
 
 def poll(call, route, key, task, *, seconds, sleep, submitted=False):
     deadline, failures = time.monotonic() + seconds, 0
+    max_failures = 15 if submitted else 5
     while time.monotonic() < deadline:
         try:
             result = call(route, {key: task})
         except UpgradeError as error:
             # Only status reads are retried. Submitting an update is never retried.
             failures += 1
-            if failures >= 5 or (not submitted and error.code not in (0, 10050)):
+            if failures >= max_failures or (not submitted and error.code not in (0, 10050)):
                 if submitted:
                     raise OutcomeUnknown('task_unobserved', error.code) from error
                 raise
-            sleep(0.5)
+            sleep(2)
             continue
         failures = 0
         phase = result.get('status')
@@ -179,7 +180,11 @@ def execute(job, request, call, sleep):
     except UpgradeError as error:
         raise OutcomeUnknown('submission_unknown') from error
     write(job, 'task-id', task_id)
-    poll(call, '/rpc/v1/common/status', 'taskId', task_id, seconds=900, sleep=sleep, submitted=True)
+    try:
+        poll(call, '/rpc/v1/common/status', 'taskId', task_id, seconds=900, sleep=sleep, submitted=True)
+    except OutcomeUnknown:
+        if installed_version(request['installed_file']) != target:
+            raise
     actual = installed_version(request['installed_file'])
     if not actual:
         raise OutcomeUnknown('version_unobserved')

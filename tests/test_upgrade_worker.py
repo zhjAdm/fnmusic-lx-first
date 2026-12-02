@@ -217,3 +217,59 @@ def test_real_unix_http_client_uses_local_daemon_protocol(tmp_path):
             server.shutdown()
             server.server_close()
             thread.join()
+
+
+def test_submitted_poll_tolerates_transient_10900_with_backoff(tmp_path):
+    from fnmusic import upgrade_worker as module
+
+    installed = fixture_job(tmp_path)
+    base_call, _ = daemon(installed)
+    status_calls = 0
+    sleeps = []
+
+    def flaky(route, body):
+        nonlocal status_calls
+        if route == '/rpc/v1/common/status':
+            status_calls += 1
+            if status_calls <= 6:
+                raise module.UpgradeError('daemon_rejected', 10900)
+            return {'status': 2}
+        return base_call(route, body)
+
+    assert module.run(tmp_path, call=flaky, sleep=sleeps.append) == 0
+    assert (tmp_path / 'status').read_text().strip() == 'verifying'
+    assert status_calls == 7
+    assert sleeps == [2] * 6
+
+
+def test_submitted_poll_10900_verifies_disk_version_before_unknown(tmp_path):
+    from fnmusic import upgrade_worker as module
+
+    # Case 1: disk version already updated -> succeed with verifying
+    job_ok = tmp_path / 'ok'
+    job_ok.mkdir()
+    installed_ok = fixture_job(job_ok)
+    base_ok, _ = daemon(installed_ok, actual_version='0.1.13')
+
+    def always_10900_ok(route, body):
+        if route == '/rpc/v1/common/status':
+            raise module.UpgradeError('daemon_rejected', 10900)
+        return base_ok(route, body)
+
+    assert module.run(job_ok, call=always_10900_ok, sleep=lambda _: None) == 0
+    assert (job_ok / 'status').read_text().strip() == 'verifying'
+
+    # Case 2: disk version NOT updated -> still report unknown with daemon-code 10900
+    job_fail = tmp_path / 'fail'
+    job_fail.mkdir()
+    installed_fail = fixture_job(job_fail)
+    base_fail, _ = daemon(installed_fail, actual_version='0.1.12')
+
+    def always_10900_fail(route, body):
+        if route == '/rpc/v1/common/status':
+            raise module.UpgradeError('daemon_rejected', 10900)
+        return base_fail(route, body)
+
+    assert module.run(job_fail, call=always_10900_fail, sleep=lambda _: None) == 1
+    assert (job_fail / 'status').read_text().strip() == 'unknown'
+    assert (job_fail / 'daemon-code').read_text().strip() == '10900'
