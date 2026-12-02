@@ -273,3 +273,50 @@ def test_submitted_poll_10900_verifies_disk_version_before_unknown(tmp_path):
     assert module.run(job_fail, call=always_10900_fail, sleep=lambda _: None) == 1
     assert (job_fail / 'status').read_text().strip() == 'unknown'
     assert (job_fail / 'daemon-code').read_text().strip() == '10900'
+
+
+def test_fnos_1205_package_verification_sends_signature_confirmation(tmp_path):
+    from fnmusic.upgrade_worker import run
+
+    fingerprint = 'd635537bc83f58ba666964b82be11e4e6f8bac68c4d54a6d162aa9054ca42ea4'
+    installed = fixture_job(tmp_path)
+    base_call, calls = daemon(installed)
+
+    def with_verification(route, body):
+        result = base_call(route, body)
+        if route == '/rpc/v1/update/info' and body:
+            result['packageVerification'] = {
+                'status': 'unsigned',
+                'reason': 'signature_missing',
+                'fingerprint': fingerprint,
+                'requiresConfirmation': True,
+            }
+        return result
+
+    assert run(tmp_path, call=with_verification, sleep=lambda _: None) == 0
+    assert (tmp_path / 'status').read_text().strip() == 'verifying'
+    params = next(body['systemParameters'] for route, body in calls if route == '/rpc/v1/update/task')
+    assert params['signatureConfirmation'] == fingerprint
+
+
+def test_fnos_1205_invalid_fingerprint_refuses_submission(tmp_path):
+    from fnmusic.upgrade_worker import run
+
+    installed = fixture_job(tmp_path)
+    base_call, calls = daemon(installed)
+
+    def bad_verification(route, body):
+        result = base_call(route, body)
+        if route == '/rpc/v1/update/info' and body:
+            result['packageVerification'] = {
+                'status': 'unsigned',
+                'reason': 'signature_missing',
+                'fingerprint': 'not-a-sha256',
+                'requiresConfirmation': True,
+            }
+        return result
+
+    assert run(tmp_path, call=bad_verification, sleep=lambda _: None) == 1
+    assert (tmp_path / 'status').read_text().strip() == 'error'
+    assert (tmp_path / 'reason').read_text().strip() == 'signature_unverified'
+    assert not any(route == '/rpc/v1/update/task' for route, _ in calls)

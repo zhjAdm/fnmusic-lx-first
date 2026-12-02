@@ -65,6 +65,7 @@ class SelfUpgrade:
                     'version_not_updated': '应用中心任务已结束，但磁盘版本未更新，请使用应用中心手动升级',
                     'daemon_rejected': '应用中心拒绝升级，请检查返回代码并使用应用中心手动升级',
                     'volume_unverified': '无法确认原安装卷和数据卷，已停止升级，请使用应用中心手动升级',
+                    'signature_unverified': '无法确认安装包校验指纹，已停止升级，请使用应用中心手动升级',
                     'daemon_unavailable': '无法连接应用中心升级接口，请使用应用中心手动升级',
                 }
                 reason_path = self.folder / data['job'] / 'reason'

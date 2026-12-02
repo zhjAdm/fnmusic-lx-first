@@ -84,7 +84,7 @@ $('update-directory-form').addEventListener('input',()=>{updateDirty=true;$('upd
 $('update-directory-form').addEventListener('submit',event=>{event.preventDefault();action(async()=>{const state=await api('update/settings',{download_dir:$('update-directory').value.trim(),mirror_prefix:$('update-mirror')?$('update-mirror').value.trim():''});updateDirty=false;renderUpdate(state);message('更新下载设置已保存，之后的下载将使用此配置。');});});
 $('update-check').addEventListener('click',()=>action(async()=>{message('正在检查 GitHub 发布版本…');const state=await api('update/check',{});renderUpdate(state);message(state.available?'发现新版本，可以下载。':'检查完成，当前无需更新。');}));
 $('update-download').addEventListener('click',()=>action(async()=>{if(updateDirty)throw Error('请先保存安装包下载目录。');renderUpdate(await api('update/download',{}));message('已开始下载安装包，完成后将显示 NAS 保存位置。');}));
-$('update-install').addEventListener('click',()=>action(async()=>{if(updateDirty)throw Error('请先保存安装包下载目录。');renderUpdate(await api('update/install',{confirm:true}));message('已开始下载并升级，期间扩展会短暂重启，请等待此页重新连接。');}));
+$('update-install').addEventListener('click',()=>action(async()=>{if(updateDirty)throw Error('请先保存安装包下载目录。');const targetVer=updateState.latest?.version?` v${updateState.latest.version}`:'';if(!confirm(`确认下载并覆盖升级到${targetVer}？\n\n安装包将从 GitHub 发布页下载并执行 SHA256 校验；在 fnOS 1.2.05+ 系统上，如安装包为第三方未签名包，确认后将按系统校验指纹提交覆盖升级。`))return;renderUpdate(await api('update/install',{confirm:true}));message('已开始下载并升级，期间扩展会短暂重启，请等待此页重新连接。');}));
 setInterval(()=>{if(currentView==='updates'&&!document.hidden)refreshUpdate();},2000);
 const menuPages={
 settings:{title:'扩展设置',eyebrow:'音乐扩展 / 管理',description:'管理飞牛音乐的在线音源、下载目录与每日推荐'},

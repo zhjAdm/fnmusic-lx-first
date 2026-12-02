@@ -164,7 +164,8 @@ def execute(job, request, call, sleep):
             or staged.get('packageType') not in ('file', 'path') or staged.get('installed') is not True):
         raise UpgradeError('staged_package_mismatch')
     identity = {'appName': APP, 'updateVersion': target, 'packageType': staged['packageType'], 'language': 'zh-CN'}
-    info = call('/rpc/v1/update/info', identity).get('wizardInfo', {})
+    update_info = call('/rpc/v1/update/info', identity)
+    info = update_info.get('wizardInfo', {})
     if (not isinstance(info, dict) or type(info.get('installedVolumeID')) is not int
             or info['installedVolumeID'] != request['install_volume']):
         raise UpgradeError('volume_unverified')
@@ -173,6 +174,12 @@ def execute(job, request, call, sleep):
             raise UpgradeError('staged_package_mismatch')
     parameters = {'agreedToProtocol': True, 'installVolumeID': request['install_volume'],
                   'dataVolumeId': request['data_volume'], 'immediateStart': False}
+    verification = update_info.get('packageVerification')
+    if isinstance(verification, dict) and verification.get('requiresConfirmation') is True:
+        fingerprint = verification.get('fingerprint')
+        if not isinstance(fingerprint, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', fingerprint):
+            raise UpgradeError('signature_unverified')
+        parameters['signatureConfirmation'] = fingerprint
     write(job, 'submitted', '1')
     task = call('/rpc/v1/update/task', {**identity, 'systemParameters': parameters, 'customParameters': []})
     try:
