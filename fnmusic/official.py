@@ -92,6 +92,15 @@ class Official:
             raise HTTPException(401, "无法确认用户身份")
         return str(data["guid"])
 
+    async def track_metadata(self, guid, headers):
+        data = await self.api(
+            "GET", "/music/api/v1/track/metadata", headers, params={"guid": guid}
+        )
+        if not isinstance(data, dict):
+            return {}
+        track = data.get("track")
+        return track if isinstance(track, dict) else data
+
     async def search(self, title, headers, page=1, size=100):
         data = await self.api(
             "GET",

@@ -483,6 +483,34 @@ def create_app(
             "source": "official",
         }
 
+    async def log_native_playback(request, item, status):
+        try:
+            async with asyncio.timeout(2):
+                metadata = await app.state.official.track_metadata(
+                    item["guid"], request.headers
+                )
+        except (TimeoutError, HTTPException, httpx.HTTPError, ValueError):
+            metadata = {}
+
+        title = metadata.get("title") or metadata.get("name")
+        artists = metadata.get("artists")
+        artist = ""
+        if isinstance(artists, list):
+            artist = "、".join(
+                entry["name"].strip()
+                for entry in artists
+                if isinstance(entry, dict)
+                and isinstance(entry.get("name"), str)
+                and entry["name"].strip()
+            )
+        if not artist:
+            artist = metadata.get("artist") or metadata.get("singer")
+        if isinstance(title, str) and title.strip():
+            item = dict(item, title=title.strip())
+        if isinstance(artist, str) and artist.strip():
+            item = dict(item, artist=artist.strip())
+        playback_note("play.local_forwarded", request, item, mode="official", status=status)
+
     @app.api_route(PREFIX + "track/stream", methods=["GET", "HEAD"])
     @app.api_route(PREFIX + "track/stream/{subpath:path}", methods=["GET", "HEAD"])
     async def stream(request: Request):
@@ -494,7 +522,15 @@ def create_app(
             try:
                 response = await forward(request)
                 observe_delivery(request, response, item, "official", started)
-                if record and response.status_code < 400:
+                if record and response.status_code < 400 and re.fullmatch(
+                    r"[0-9a-fA-F]{32}", item["guid"]
+                ) and (item["title"].startswith("官方曲库歌曲") or not item.get("artist")):
+                    task = asyncio.create_task(
+                        log_native_playback(request, item, response.status_code)
+                    )
+                    bg_tasks.add(task)
+                    task.add_done_callback(bg_tasks.discard)
+                elif record and response.status_code < 400:
                     playback_note(
                         "play.local_forwarded",
                         request,

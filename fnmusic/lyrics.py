@@ -297,22 +297,18 @@ class LyricsService:
         duration = int((info or {}).get("duration") or 0)
         if (not title or title.startswith("官方曲库歌曲")) and official and headers and guid:
             try:
-                meta = await official.api(
-                    "GET", "/music/api/v1/track/metadata", headers, params={"guid": guid}
-                )
-                if isinstance(meta, dict):
-                    track_meta = meta.get("track") if isinstance(meta.get("track"), dict) else meta
-                    title = str(track_meta.get("title") or track_meta.get("name") or title).strip()
-                    artists = track_meta.get("artists") or []
-                    if artists and isinstance(artists, list):
-                        artist = "、".join(
-                            str(a.get("name") or "") for a in artists if isinstance(a, dict)
-                        ).strip() or artist
-                    elif isinstance(track_meta.get("artist"), str):
-                        artist = track_meta["artist"].strip() or artist
-                    elif isinstance(track_meta.get("singer"), str):
-                        artist = track_meta["singer"].strip() or artist
-                    duration = int(track_meta.get("duration") or duration or 0)
+                track_meta = await official.track_metadata(guid, headers)
+                title = str(track_meta.get("title") or track_meta.get("name") or title).strip()
+                artists = track_meta.get("artists") or []
+                if artists and isinstance(artists, list):
+                    artist = "、".join(
+                        str(a.get("name") or "") for a in artists if isinstance(a, dict)
+                    ).strip() or artist
+                elif isinstance(track_meta.get("artist"), str):
+                    artist = track_meta["artist"].strip() or artist
+                elif isinstance(track_meta.get("singer"), str):
+                    artist = track_meta["singer"].strip() or artist
+                duration = int(track_meta.get("duration") or duration or 0)
             except (httpx.HTTPError, ValueError, Exception):
                 pass
         if not title or title.startswith("官方曲库歌曲"):

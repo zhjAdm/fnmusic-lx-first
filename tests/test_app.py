@@ -571,15 +571,24 @@ def test_play_history_distinguishes_redirect_and_ignores_head_and_continuation(
     assert "signature" not in str(rows) and "private-cookie" not in str(rows)
 
 
-def test_native_local_play_history_preserves_transparent_forward_without_extra_calls(
-    tmp_path,
-):
+@pytest.mark.parametrize("metadata_available", [True, False])
+def test_native_local_play_history_resolves_metadata(tmp_path, metadata_available):
+    from time import monotonic, sleep
     from fnmusic.logs import read_events
 
     calls = []
 
     def official(req):
         calls.append(req)
+        if req.url.path.endswith("/track/metadata"):
+            assert req.url.params["guid"] == "a" * 32
+            assert req.headers["cookie"] == "private-cookie"
+            assert "range" not in req.headers
+            if not metadata_available:
+                return httpx.Response(404)
+            return httpx.Response(200, json={"code": 0, "data": {"track": {
+                "title": "真实歌名", "artists": [{"name": "歌手一"}, {"name": "歌手二"}],
+            }}})
         return httpx.Response(
             200, content=b"local-audio", headers={"content-type": "audio/mpeg"}
         )
@@ -600,10 +609,19 @@ def test_native_local_play_history_preserves_transparent_forward_without_extra_c
             headers={"cookie": "private-cookie"},
         )
         assert response.content == b"local-audio"
-    assert len(calls) == 1
+        deadline = monotonic() + 2
+        while monotonic() < deadline:
+            if any(r["event"] == "play.local_forwarded" for r in read_events(tmp_path)):
+                break
+            sleep(0.01)
+    assert [r.url.path.rsplit("/", 1)[-1] for r in calls] == ["stream", "metadata"]
     row = next(r for r in read_events(tmp_path) if r["event"] == "play.local_forwarded")
     assert row["source"] == "official" and row["task"] == "a" * 32
     assert "private-cookie" not in str(row)
+    if metadata_available:
+        assert (row["title"], row["artist"]) == ("真实歌名", "歌手一、歌手二")
+    else:
+        assert row["title"] == "官方曲库歌曲（未取得曲目信息）"
 
 
 def test_identity_timeout_logs_interface_without_unauthenticated_search_term(tmp_path):
