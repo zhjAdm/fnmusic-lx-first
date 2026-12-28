@@ -394,5 +394,205 @@ async def test_play_falls_back_to_other_platform_when_primary_returns_403(tmp_pa
         assert body == b"tx-audio-bytes"
         assert resolved_sources == [("kw", "320k"), ("kw", "128k"), ("tx", "320k")]
         assert media.bindings[("u1", track["guid"])][1]["fnmusic_raw"]["source"] == "tx"
+        assert res.fnmusic_source == "tx"
+        media.close()
+    store.close()
+
+
+def test_playback_matcher_rejects_loose_and_wrong_candidates():
+    from fnmusic.media import _match_playback_candidate
+
+    base = {
+        "name": "一言难尽",
+        "singer": "张宇",
+        "albumName": "一言难尽",
+        "interval": "04:05",
+        "songmid": "tx-1",
+        "source": "tx",
+    }
+    assert _match_playback_candidate(base, "一言难尽", "张宇", 245_000) is not None
+    # Reject empty / generic artist when original has a known artist
+    assert _match_playback_candidate({**base, "singer": "未知歌手"}, "一言难尽", "张宇", 245_000) is None
+    assert _match_playback_candidate({**base, "singer": "群星"}, "一言难尽", "张宇", 245_000) is None
+    # Reject substring-only artist mismatch
+    assert _match_playback_candidate({**base, "singer": "张宇鹏"}, "一言难尽", "张宇", 245_000) is None
+    # Reject substring-only title or variant mismatch
+    assert _match_playback_candidate({**base, "name": "一言"}, "一言难尽", "张宇", 245_000) is None
+    assert _match_playback_candidate({**base, "name": "一言难尽 (DJ版)"}, "一言难尽", "张宇", 245_000) is None
+    assert _match_playback_candidate({**base, "name": "一言难尽 (伴奏)"}, "一言难尽", "张宇", 245_000) is None
+    assert _match_playback_candidate({**base, "name": "一言难尽 (Live)"}, "一言难尽", "张宇", 245_000) is None
+    # Reject duration mismatch > 10s
+    assert _match_playback_candidate({**base, "interval": "02:30"}, "一言难尽", "张宇", 245_000) is None
+    # Accept benign bracket metadata with same duration
+    assert _match_playback_candidate({**base, "name": "一言难尽 (国语)"}, "一言难尽", "张宇", 245_000) is not None
+
+
+@pytest.mark.asyncio
+async def test_lx_search_interleaves_platforms_before_limit():
+    from fnmusic.lx import LX
+
+    def handler(req):
+        src = req.url.params["source"]
+        return httpx.Response(
+            200,
+            json=[
+                {"name": f"{src}-1", "singer": "A", "songmid": f"{src}1", "source": src},
+                {"name": f"{src}-2", "singer": "A", "songmid": f"{src}2", "source": src},
+                {"name": f"{src}-3", "singer": "A", "songmid": f"{src}3", "source": src},
+            ],
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://lx"
+    ) as client:
+        lx = LX(client, "pw", ["kg", "tx", "wy"])
+        rows = await lx.search("一言难尽", 1, 4)
+        assert [r["source"] for r in rows] == ["kg", "tx", "wy", "kg"]
+
+
+@pytest.mark.asyncio
+async def test_play_rejects_preview_or_cross_source_mismatch_and_falls_back(tmp_path):
+    store = Store(tmp_path / "s.db")
+    kw_raw = {
+        "name": "一言难尽",
+        "singer": "张宇",
+        "albumName": "一言难尽",
+        "interval": "04:05",
+        "songmid": "kw-999",
+        "source": "kw",
+    }
+    track = store.save_track(kw_raw)
+
+    class MismatchLX:
+        async def qualities(self, source):
+            return ["320k"]
+
+        async def search(self, keyword, page=1, limit=20, *, exclude_sources=None):
+            return [
+                {
+                    "name": "一言难尽",
+                    "singer": "张宇",
+                    "albumName": "一言难尽",
+                    "interval": "04:05",
+                    "songmid": "tx-888",
+                    "source": "tx",
+                }
+            ]
+
+        async def resolve(self, raw, quality):
+            if raw["source"] == "kw":
+                return {
+                    "url": "https://93.184.216.34/kw-preview.mp3",
+                    "requestedSource": "kw",
+                    "downloadSource": "wy",
+                }
+            return {
+                "url": "https://93.184.216.34/tx-full.mp3",
+                "requestedSource": "tx",
+                "downloadSource": "tx",
+            }
+
+    def upstream(req):
+        if "kw-preview" in str(req.url):
+            # 30s preview (~480 KB) for a 245s song -> should be rejected as audio_mismatch
+            return httpx.Response(
+                206,
+                content=b"bad",
+                headers={
+                    "content-type": "audio/mpeg",
+                    "content-range": "bytes 0-2/480000",
+                },
+            )
+        return httpx.Response(
+            206,
+            content=b"good-tx",
+            headers={
+                "content-type": "audio/mpeg",
+                "content-range": "bytes 0-6/9800000",
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        media = Media(
+            client,
+            MismatchLX(),
+            None,
+            store,
+            Config(data_dir=tmp_path / "data", play_mode="proxy", play_quality="320k"),
+        )
+        res = await media.play(track, "u1", {}, "bytes=0-1048575", False, force_proxy=True)
+        assert res.status_code == 206
+        assert res.fnmusic_source == "tx"
+        assert res.fnmusic_download_source == "tx"
+        body = b"".join([chunk async for chunk in res.body_iterator])
+        assert body == b"good-tx"
+        media.close()
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_continuation_hits_cached_stream(tmp_path):
+    store = Store(tmp_path / "s.db")
+    kw_raw = {
+        "name": "一言难尽",
+        "singer": "张宇",
+        "albumName": "一言难尽",
+        "interval": "04:05",
+        "songmid": "kw-1",
+        "source": "kw",
+    }
+    track = store.save_track(kw_raw)
+    upstream_hits = []
+
+    class FallbackLX:
+        async def qualities(self, source):
+            return ["320k"]
+
+        async def search(self, keyword, page=1, limit=20, *, exclude_sources=None):
+            return [
+                {
+                    "name": "一言难尽",
+                    "singer": "张宇",
+                    "albumName": "一言难尽",
+                    "interval": "04:05",
+                    "songmid": "tx-1",
+                    "source": "tx",
+                }
+            ]
+
+        async def resolve(self, raw, quality):
+            if raw["source"] == "kw":
+                return {"url": "https://93.184.216.34/kw-fail.mp3"}
+            return {"url": "https://93.184.216.34/tx-ok.mp3"}
+
+    def upstream(req):
+        upstream_hits.append(str(req.url))
+        if "kw-fail" in str(req.url):
+            return httpx.Response(403)
+        return httpx.Response(
+            200,
+            content=b"0123456789",
+            headers={"content-type": "audio/mpeg", "content-length": "10"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        media = Media(
+            client,
+            FallbackLX(),
+            None,
+            store,
+            Config(data_dir=tmp_path / "data", play_mode="proxy", play_quality="320k"),
+        )
+        first = await media.play(track, "u1", {}, None, False, force_proxy=True)
+        assert b"".join([c async for c in first.body_iterator]) == b"0123456789"
+        # Continuation range request should be served from stream-cache using fallback cache_guid
+        cont = await media.play(track, "u1", {}, "bytes=4-7", False, force_proxy=True)
+        assert cont.status_code == 206
+        assert cont.fnmusic_source == "tx"
+        assert b"".join([c async for c in cont.body_iterator]) == b"4567"
+        assert upstream_hits == [
+            "https://93.184.216.34/kw-fail.mp3",
+            "https://93.184.216.34/tx-ok.mp3",
+        ]
         media.close()
     store.close()

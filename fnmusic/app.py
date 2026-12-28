@@ -438,7 +438,8 @@ def create_app(
                 status=response.status_code,
                 task=item["guid"],
                 title=item["title"],
-                source=item.get("source", ""),
+                source=getattr(response, "fnmusic_source", "") or item.get("source", ""),
+                download_source=getattr(response, "fnmusic_download_source", ""),
                 quality=getattr(response, "fnmusic_quality", ""),
                 startup_ms=round((ready - started) * 1000),
                 **context,
@@ -571,16 +572,27 @@ def create_app(
                     if mode == "local"
                     else "play.proxy_started"
                 )
+                actual_source = getattr(response, "fnmusic_source", "")
+                logged_item = (
+                    dict(item, source=actual_source)
+                    if actual_source and actual_source != item.get("source", "")
+                    else item
+                )
+                extra_fields = {}
+                download_source = getattr(response, "fnmusic_download_source", "")
+                if download_source:
+                    extra_fields["download_source"] = download_source
                 playback_note(
                     outcome if response.status_code < 400 else "play.failed",
                     request,
-                    item,
+                    logged_item,
                     user,
                     level="INFO" if response.status_code < 400 else "ERROR",
                     mode=mode,
                     quality=getattr(response, "fnmusic_quality", ""),
                     status=response.status_code,
                     duration_ms=round((time.monotonic() - started) * 1000),
+                    **extra_fields,
                 )
             return response
         except Exception as exc:

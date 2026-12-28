@@ -81,14 +81,24 @@ class LX:
             *(one(p) for p in primary), return_exceptions=True
         )
         successes = [g for g in groups if isinstance(g, list)]
-        rows = [row for group in successes for row in group]
+        rows = [
+            row
+            for batch in zip_longest(*successes)
+            for row in batch
+            if row is not None
+        ]
         if demoted and not rows:
             fallback_groups = await asyncio.gather(
                 *(one(p) for p in demoted), return_exceptions=True
             )
             groups = list(groups) + list(fallback_groups)
             successes = [g for g in groups if isinstance(g, list)]
-            rows = [row for group in successes for row in group]
+            rows = [
+                row
+                for batch in zip_longest(*successes)
+                for row in batch
+                if row is not None
+            ]
         if not successes:
             cause = next((item for item in groups if isinstance(item, Exception)), None)
             raise RuntimeError("LX search unavailable") from cause

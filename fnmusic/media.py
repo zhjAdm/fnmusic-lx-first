@@ -15,9 +15,9 @@ import httpx
 from fastapi import HTTPException
 from starlette.responses import RedirectResponse, Response
 from .streams import ClosingStream
-from .models import QUALITIES, quality_order
+from .models import QUALITIES, normalize, quality_order, track_from_raw
 from .logs import event
-from .lyrics import _match_candidate
+from .lyrics import _artist_tokens
 
 BINDING_TTL = 1800
 DEFAULT_MEDIA_UA = (
@@ -29,6 +29,33 @@ STREAM_CACHE_MAX_BYTES = 80 * 1024 * 1024
 STREAM_CACHE_MAX_SINGLE = 32 * 1024 * 1024
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 CONTENT_RANGE_TOTAL_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)")
+TITLE_BRACKET_RE = re.compile(r"\s*[\(\[（【《][^()\[\]（）【】《》]*[\)\]）】》]")
+TITLE_DASH_SUFFIX_RE = re.compile(r"\s*[-—–]\s*(?:伴奏|纯音乐|instrumental|karaoke|ktv|dj版?|remix|串烧|翻唱|cover|铃声|live|现场).*$", re.IGNORECASE)
+PLAYBACK_VARIANT_TOKENS = (
+    "伴奏",
+    "纯音乐",
+    "instrumental",
+    "karaoke",
+    "ktv",
+    "dj",
+    "remix",
+    "串烧",
+    "翻唱",
+    "cover",
+    "铃声",
+    "ringtone",
+    "片段",
+    "live",
+    "现场",
+)
+PLAYBACK_MAX_DURATION_DIFF_MS = 10_000
+AUDIO_MIN_CHECK_BYTES = 64 * 1024
+AUDIO_MIN_BYTES_PER_SEC = 8_800
+AUDIO_MISMATCH_MIN_BYTES_PER_SEC = 12_000
+LOSSY_MAX_BYTES_PER_SEC = {
+    "128k": 24_000,
+    "320k": 52_000,
+}
 
 MEDIA_HEADERS = {
     "content-type",
@@ -46,7 +73,7 @@ class MediaResponseError(ValueError):
     def __init__(self, response, reason):
         super().__init__("Audio response rejected")
         self.response = response
-        self.request = response.request
+        self.request = getattr(response, "request", None)
         self.reason = reason
 
 
@@ -112,6 +139,85 @@ async def open_media(client, method, url, headers=None):
             raise MediaResponseError(response, "not_audio")
         return response
     raise MediaResponseError(response, "redirect_limit")
+
+
+def _title_variants(text):
+    norm = normalize(text)
+    found = set()
+    for token in PLAYBACK_VARIANT_TOKENS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])" if token.isascii() else re.escape(token), norm):
+            found.add(token)
+    return found
+
+
+def _base_title(text):
+    stripped = TITLE_BRACKET_RE.sub("", str(text or ""))
+    stripped = TITLE_DASH_SUFFIX_RE.sub("", stripped)
+    return normalize(stripped)
+
+
+def _match_playback_candidate(raw, title, artist, duration_ms=0):
+    try:
+        item = track_from_raw(raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    norm_title = normalize(title)
+    item_title = normalize(item["title"])
+    if not norm_title or not item_title:
+        return None
+    if _title_variants(title) != _title_variants(item["title"]):
+        return None
+    if item_title == norm_title:
+        score = 100
+    else:
+        base_target = _base_title(title)
+        base_item = _base_title(item["title"])
+        if not base_target or base_target != base_item:
+            return None
+        score = 80
+    norm_artist = normalize(artist)
+    item_artist = normalize(item["artist"])
+    local_tokens = _artist_tokens(artist)
+    item_tokens = _artist_tokens(item["artist"])
+    if local_tokens:
+        if not item_tokens:
+            return None
+        if item_artist == norm_artist:
+            score += 60
+        elif set(local_tokens) == set(item_tokens):
+            score += 55
+        else:
+            overlap = set(local_tokens) & set(item_tokens)
+            if not overlap:
+                return None
+            score += 35
+    if duration_ms and item.get("duration"):
+        diff = abs(int(item["duration"]) - int(duration_ms))
+        if diff > PLAYBACK_MAX_DURATION_DIFF_MS:
+            return None
+        if diff <= 3000:
+            score += 25
+        else:
+            score += 10
+    return score, item
+
+
+def _check_audio_sanity(track, target, quality, result, total_bytes):
+    duration_ms = int(track.get("duration") or 0)
+    if duration_ms < 60_000 or total_bytes < AUDIO_MIN_CHECK_BYTES:
+        return
+    duration_sec = duration_ms / 1000.0
+    requested = str(target.get("requestedSource") or track.get("source") or "").strip().lower()
+    downloaded = str(target.get("downloadSource") or "").strip().lower()
+    cross_source = bool(requested and downloaded and requested != downloaded)
+    min_bps = AUDIO_MISMATCH_MIN_BYTES_PER_SEC if cross_source else AUDIO_MIN_BYTES_PER_SEC
+    if total_bytes < duration_sec * min_bps:
+        raise MediaResponseError(result, "audio_mismatch")
+    if cross_source and quality in LOSSY_MAX_BYTES_PER_SEC:
+        content_type = str(result.headers.get("content-type") or "").lower()
+        if "mpeg" in content_type or "mp3" in content_type or "aac" in content_type or "mp4" in content_type:
+            if total_bytes > duration_sec * LOSSY_MAX_BYTES_PER_SEC[quality]:
+                raise MediaResponseError(result, "audio_mismatch")
 
 
 def _response_total_bytes(status_code, headers):
@@ -345,10 +451,15 @@ class Media:
                 result.fnmusic_mode = "local"
                 return result
             quality = target.get("fnmusic_quality", "")
-            cached = self._try_cache(track["guid"], quality, range_header, head)
+            cache_guid = target.get("fnmusic_cache_guid") or track["guid"]
+            actual_source = target.get("fnmusic_source") or track.get("source", "")
+            download_source = target.get("fnmusic_download_source", "")
+            cached = self._try_cache(cache_guid, quality, range_header, head)
             if cached is not None:
                 cached.fnmusic_mode = "proxy"
                 cached.fnmusic_quality = quality
+                cached.fnmusic_source = actual_source
+                cached.fnmusic_download_source = download_source
                 return cached
             try:
                 result = await self.deliver(
@@ -374,16 +485,22 @@ class Media:
                     if hasattr(result, "aclose"):
                         await result.aclose()
                     raise HTTPException(409, "播放资源已变化，请重新播放")
+                download_source = str(fresh.get("downloadSource") or download_source)
                 remembered = {
                     **fresh,
                     "fnmusic_quality": quality,
                     "fnmusic_total_bytes": actual_total or expected_total,
+                    "fnmusic_cache_guid": cache_guid,
+                    "fnmusic_source": actual_source,
+                    "fnmusic_download_source": download_source,
                 }
                 if "fnmusic_raw" in target:
                     remembered["fnmusic_raw"] = target["fnmusic_raw"]
                 self.remember(user, track["guid"], remembered)
             result.fnmusic_mode = "direct" if result.status_code == 302 else "proxy"
             result.fnmusic_quality = quality
+            result.fnmusic_source = actual_source
+            result.fnmusic_download_source = download_source
             return result
         last_error = None
         if self.official:
@@ -468,12 +585,17 @@ class Media:
                         "fnmusic_total_bytes": _response_total_bytes(
                             cached.status_code, cached.headers
                         ),
+                        "fnmusic_cache_guid": cache_guid,
+                        "fnmusic_source": source,
+                        "fnmusic_download_source": "",
                     }
                     if is_fallback:
                         binding["fnmusic_raw"] = candidate["raw"]
                     self.remember(user, primary_track["guid"], binding)
                     cached.fnmusic_mode = "proxy"
                     cached.fnmusic_quality = quality
+                    cached.fnmusic_source = source
+                    cached.fnmusic_download_source = ""
                     return cached, None
                 try:
                     target = await self.lx.resolve(candidate["raw"], quality)
@@ -492,10 +614,22 @@ class Media:
                     total_bytes = _response_total_bytes(
                         result.status_code, result.headers
                     )
+                    try:
+                        _check_audio_sanity(
+                            candidate, target, quality, result, total_bytes
+                        )
+                    except MediaResponseError:
+                        if hasattr(result, "aclose"):
+                            await result.aclose()
+                        raise
+                    download_source = str(target.get("downloadSource") or "")
                     binding = {
                         **target,
                         "fnmusic_quality": quality,
                         "fnmusic_total_bytes": total_bytes,
+                        "fnmusic_cache_guid": cache_guid,
+                        "fnmusic_source": source,
+                        "fnmusic_download_source": download_source,
                     }
                     if is_fallback:
                         binding["fnmusic_raw"] = candidate["raw"]
@@ -504,6 +638,8 @@ class Media:
                         "direct" if result.status_code == 302 else "proxy"
                     )
                     result.fnmusic_quality = quality
+                    result.fnmusic_source = source
+                    result.fnmusic_download_source = download_source
                     return result, None
                 except (
                     httpx.HTTPError,
@@ -576,7 +712,7 @@ class Media:
                 continue
             if failed_source and raw.get("source") == failed_source:
                 continue
-            matched = _match_candidate(raw, title, artist, duration)
+            matched = _match_playback_candidate(raw, title, artist, duration)
             if matched is not None:
                 scored.append(matched)
         scored.sort(key=lambda pair: pair[0], reverse=True)

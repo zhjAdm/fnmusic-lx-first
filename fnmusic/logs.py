@@ -60,7 +60,7 @@ def error_summary(error):
         result["official_code"] = error.official_code
     reason = getattr(error, "reason", None)
     if type(reason) is str and reason in {
-        "http_status", "not_audio", "redirect_without_location", "redirect_limit"
+        "http_status", "not_audio", "redirect_without_location", "redirect_limit", "audio_mismatch"
     }:
         result["reason"] = reason
     if isinstance(error, ImportError) and error.name:
@@ -165,6 +165,7 @@ def event(data_dir, component, name, *, level="INFO", error=None, **fields):
             "artist",
             "style",
             "source",
+            "download_source",
             "user",
             "mode",
             "total",
