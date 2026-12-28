@@ -401,3 +401,101 @@ def test_page_versions_follow_running_version_without_editing_template(tmp_path,
             assert '版本 9.8.7 · LX' in response.text
             assert '@VERSION@' not in response.text
         assert client.get('/api/state', headers=ADMIN).json()['app_version'] == '9.8.7'
+
+
+def test_monitor_automatically_retakes_over_after_official_update(tmp_path):
+    import time
+
+    class MonitoredControl:
+        active = False
+        socket_healthy = False
+        official_up = True
+        starts = 0
+        restarts = 0
+
+        async def running(self):
+            return self.active
+
+        async def healthy(self):
+            return self.active and self.socket_healthy
+
+        async def official_ready(self):
+            return self.official_up
+
+        async def enable(self):
+            self.active = True
+            self.socket_healthy = True
+            self.starts += 1
+
+        async def restart(self):
+            self.active = True
+            self.socket_healthy = True
+            self.restarts += 1
+
+        async def disable(self):
+            self.active = False
+            self.socket_healthy = False
+
+    config = Config(
+        data_dir=tmp_path / "state", download_dir=tmp_path / "not-configured"
+    )
+    env = tmp_path / "worker.env"
+    env.write_text("LX_PASSWORD='fixture-private'\n")
+    control = MonitoredControl()
+    app = create_manager(
+        config,
+        env,
+        control,
+        LX(),
+        validate_dir=lambda p: Path(p).resolve(),
+        takeover_interval=0.05,
+    )
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/source",
+                json={"name": "private.js", "content": SCRIPT},
+                headers=ADMIN,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/settings",
+                json={"download_dir": str(tmp_path / "music"), "play_mode": "direct"},
+                headers=ADMIN,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post("/api/takeover", json={"enabled": True}, headers=ADMIN).status_code
+            == 200
+        )
+        assert client.get("/api/state", headers=ADMIN).json()["takeover"] is True
+
+        # Simulate official Music updating: proxy is still running, socket link is gone,
+        # and official is temporarily down. Monitor must wait without disabling takeover.
+        control.socket_healthy = False
+        control.official_up = False
+        time.sleep(0.15)
+        assert control.restarts == 0
+        assert client.get("/api/state", headers=ADMIN).json()["takeover"] is False
+
+        # Official Music finishes updating and starts listening again.
+        control.official_up = True
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and control.restarts == 0:
+            time.sleep(0.05)
+        assert control.restarts == 1
+        assert client.get("/api/state", headers=ADMIN).json()["takeover"] is True
+        events = (config.data_dir / "logs/events.jsonl").read_text()
+        assert "takeover.auto_restored" in events
+
+        # User explicitly turns off takeover: monitor must NOT re-enable it.
+        assert (
+            client.post("/api/takeover", json={"enabled": False}, headers=ADMIN).status_code
+            == 200
+        )
+        time.sleep(0.15)
+        assert control.restarts == 1
+        assert client.get("/api/state", headers=ADMIN).json()["takeover"] is False

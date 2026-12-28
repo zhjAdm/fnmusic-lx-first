@@ -174,10 +174,9 @@ def start(root, state):
     preferences = json.loads((state / "settings.json").read_text())
     if preferences.get("takeover"):
         if not systemctl("start", "fnmusic-lx-proxy.service", check=False):
-            preferences["takeover"] = False
-            atomic_text(
-                state / "settings.json", json.dumps(preferences, ensure_ascii=False)
-            )
+            # Keep takeover=True so manager's background monitor automatically
+            # takes over once official Music finishes starting or updating.
+            event(state, "lifecycle", "takeover.deferred", level="WARNING")
 
 
 def stop(state=None):

@@ -83,8 +83,22 @@ def validate_directory(value):
 class ProxyControl:
     unit = "fnmusic-lx-proxy.service"
 
-    def __init__(self, data_dir=None):
-        self.data_dir = data_dir
+    def __init__(
+        self,
+        data_dir=None,
+        *,
+        public_socket="/var/run/trim_music.socket",
+        backup_socket="/var/run/trim_music.original.socket",
+        proxy_socket="/var/run/fnmusic-lx.socket",
+    ):
+        self.data_dir = Path(data_dir) if data_dir else None
+        self.public_socket = Path(public_socket)
+        self.backup_socket = Path(backup_socket)
+        self.proxy_socket = Path(proxy_socket)
+
+    @property
+    def state_path(self):
+        return (self.data_dir or Path("data")) / "takeover.json"
 
     async def command(self, action, *, check=True):
         proc = await asyncio.create_subprocess_exec(
@@ -118,8 +132,34 @@ class ProxyControl:
     async def running(self):
         return await self.command("is-active", check=False)
 
+    async def healthy(self):
+        if not await self.running():
+            return False
+        from scripts.socket_control import is_taken_over
+
+        return is_taken_over(
+            self.public_socket,
+            self.backup_socket,
+            self.proxy_socket,
+            self.state_path,
+        )
+
+    async def official_ready(self):
+        from scripts.socket_control import official_ready as socket_official_ready
+
+        return await asyncio.to_thread(
+            socket_official_ready,
+            self.public_socket,
+            self.backup_socket,
+            self.proxy_socket,
+            self.state_path,
+        )
+
     async def enable(self):
         await self.command("start")
+
+    async def restart(self):
+        await self.command("restart")
 
     async def disable(self):
         await self.command("stop")
@@ -164,9 +204,21 @@ class Settings:
     def write(self, data):
         atomic_text(self.path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
+    async def _control_healthy(self):
+        healthy = getattr(self.control, "healthy", None)
+        if callable(healthy):
+            return await healthy()
+        return await self.control.running()
+
+    async def _official_ready(self):
+        ready = getattr(self.control, "official_ready", None)
+        if callable(ready):
+            return await ready()
+        return True
+
     async def state(self):
         data = self.read()
-        data["takeover"] = await self.control.running()
+        data["takeover"] = await self._control_healthy()
         data["configured"] = bool(data.get("source_id") and data.get("download_dir"))
         data["source_ready"] = False
         try:
@@ -232,6 +284,47 @@ class Settings:
             data["takeover"] = enabled
             self.write(data)
         return await self.state()
+
+    async def reconcile_takeover(self):
+        """Re-apply takeover when desired in settings but disrupted (e.g. official Music updated)."""
+        data = self.read()
+        if (
+            not data.get("takeover")
+            or not data.get("source_id")
+            or not data.get("download_dir")
+        ):
+            return False
+        if await self._control_healthy():
+            return False
+        if not await self._official_ready():
+            return False
+        async with self.lock:
+            data = self.read()
+            if (
+                not data.get("takeover")
+                or not data.get("source_id")
+                or not data.get("download_dir")
+            ):
+                return False
+            if await self._control_healthy():
+                return False
+            if not await self._official_ready():
+                return False
+            try:
+                source_ready = any(
+                    [bool(await self.lx.qualities(p)) for p in self.config.platforms]
+                )
+            except Exception:
+                return False
+            if not source_ready:
+                return False
+            restart = getattr(self.control, "restart", None)
+            if callable(restart):
+                await restart()
+            else:
+                await self.control.enable()
+            event(self.config.data_dir, "manager", "takeover.auto_restored")
+            return True
 
     @transaction
     async def save_settings(self, directory, mode):

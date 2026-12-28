@@ -39,7 +39,15 @@ STATIC = Path(__file__).parent / "static"
 BASE = "/app/fnmusic-lx-first"
 
 
-def create_manager(config, env_path, control=None, lx=None, validate_dir=None, media_client=None):
+def create_manager(
+    config,
+    env_path,
+    control=None,
+    lx=None,
+    validate_dir=None,
+    media_client=None,
+    takeover_interval=5.0,
+):
     client = None
     source_health = SourceHealth(config.data_dir)
     lyrics_service = LyricsService(config.data_dir)
@@ -54,7 +62,16 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None, m
         download_client = owned_download_client
     kwargs = {"validate_dir": validate_dir} if validate_dir else {}
     settings = Settings(
-        config, env_path, control or ProxyControl(config.data_dir), lx, **kwargs
+        config,
+        env_path,
+        control
+        or ProxyControl(
+            config.data_dir,
+            backup_socket=config.upstream_socket,
+            proxy_socket=config.listen_socket,
+        ),
+        lx,
+        **kwargs,
     )
     library = Library(config)
     updater = Updater(config, **kwargs)
@@ -89,7 +106,30 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None, m
                 await asyncio.to_thread(updater.state)
                 await asyncio.sleep(30)
 
+        async def monitor_takeover():
+            backoff = takeover_interval
+            while True:
+                await asyncio.sleep(backoff)
+                try:
+                    if updater.installer.state()["state"] in ACTIVE:
+                        backoff = takeover_interval
+                        continue
+                    await settings.reconcile_takeover()
+                    backoff = takeover_interval
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    event(
+                        config.data_dir,
+                        "manager",
+                        "takeover.auto_restore_failed",
+                        level="WARNING",
+                        error=exc,
+                    )
+                    backoff = min(max(backoff * 2, takeover_interval * 3), 60.0)
+
         cleanup_task = asyncio.create_task(monitor_upgrades())
+        takeover_task = asyncio.create_task(monitor_takeover())
         event(config.data_dir, "manager", "service.started")
         try:
             if library.read()["auto_scan"] and library.read()["directories"]:
@@ -101,8 +141,9 @@ def create_manager(config, env_path, control=None, lx=None, validate_dir=None, m
         try:
             yield
         finally:
+            takeover_task.cancel()
             cleanup_task.cancel()
-            await asyncio.gather(cleanup_task, return_exceptions=True)
+            await asyncio.gather(takeover_task, cleanup_task, return_exceptions=True)
             if scan_task:
                 scan_task.cancel()
                 await asyncio.gather(scan_task, return_exceptions=True)

@@ -171,3 +171,27 @@ def test_upgrade_kg_default_to_mixed_but_keep_custom_board(tmp_path):
         (state / "worker.env").write_text(f"HOT_SOURCE=kg\nHOT_BOARD={board}\n")
         initialize(root, state)
         assert env_values(state / "worker.env")["HOT_SOURCE"] == expected
+
+
+def test_start_preserves_takeover_preference_when_official_not_ready_yet(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "app"
+    root.mkdir()
+    state = tmp_path / "var"
+    initialize(root, state)
+    prefs = json.loads((state / "settings.json").read_text())
+    prefs["takeover"] = True
+    (state / "settings.json").write_text(json.dumps(prefs))
+
+    def fake_systemctl(action, *units, check=True):
+        if units == ("fnmusic-lx-proxy.service",):
+            return False
+        return True
+
+    monkeypatch.setattr(lifecycle, "systemctl", fake_systemctl)
+    lifecycle.start(root, state)
+    saved = json.loads((state / "settings.json").read_text())
+    assert saved["takeover"] is True
+    log = (state / "logs/events.jsonl").read_text()
+    assert "takeover.deferred" in log
