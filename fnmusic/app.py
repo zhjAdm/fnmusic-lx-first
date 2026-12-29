@@ -484,7 +484,7 @@ def create_app(
             "source": "official",
         }
 
-    async def log_native_playback(request, item, status):
+    async def log_native_playback(name, request, item, mode, status):
         try:
             async with asyncio.timeout(2):
                 metadata = await app.state.official.track_metadata(
@@ -510,7 +510,16 @@ def create_app(
             item = dict(item, title=title.strip())
         if isinstance(artist, str) and artist.strip():
             item = dict(item, artist=artist.strip())
-        playback_note("play.local_forwarded", request, item, mode="official", status=status)
+        playback_note(name, request, item, mode=mode, status=status)
+
+    def record_native_playback(name, request, item, *, mode, status):
+        needs_metadata = item["title"].startswith("官方曲库歌曲") or not item.get("artist")
+        if needs_metadata and re.fullmatch(r"[0-9a-fA-F]{32}", item["guid"]):
+            task = asyncio.create_task(log_native_playback(name, request, item, mode, status))
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
+        else:
+            playback_note(name, request, item, mode=mode, status=status)
 
     @app.api_route(PREFIX + "track/stream", methods=["GET", "HEAD"])
     @app.api_route(PREFIX + "track/stream/{subpath:path}", methods=["GET", "HEAD"])
@@ -523,16 +532,8 @@ def create_app(
             try:
                 response = await forward(request)
                 observe_delivery(request, response, item, "official", started)
-                if record and response.status_code < 400 and re.fullmatch(
-                    r"[0-9a-fA-F]{32}", item["guid"]
-                ) and (item["title"].startswith("官方曲库歌曲") or not item.get("artist")):
-                    task = asyncio.create_task(
-                        log_native_playback(request, item, response.status_code)
-                    )
-                    bg_tasks.add(task)
-                    task.add_done_callback(bg_tasks.discard)
-                elif record and response.status_code < 400:
-                    playback_note(
+                if record and response.status_code < 400:
+                    record_native_playback(
                         "play.local_forwarded",
                         request,
                         item,
@@ -749,7 +750,7 @@ def create_app(
                 if not filename.endswith(".m3u8"):
                     observe_delivery(request, response, native_track(guid, request), "official_hls", started)
                 if record and response.status_code < 400:
-                    playback_note(
+                    record_native_playback(
                         "play.playlist_forwarded",
                         request,
                         native_track(guid, request),

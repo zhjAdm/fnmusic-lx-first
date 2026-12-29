@@ -572,10 +572,16 @@ def test_play_history_distinguishes_redirect_and_ignores_head_and_continuation(
 
 
 @pytest.mark.parametrize("metadata_available", [True, False])
-def test_native_local_play_history_resolves_metadata(tmp_path, metadata_available):
+@pytest.mark.parametrize("hls", [False, True], ids=["stream", "hls"])
+def test_native_local_play_history_resolves_metadata(tmp_path, metadata_available, hls):
     from time import monotonic, sleep
     from fnmusic.logs import read_events
 
+    guid = "a" * 32
+    path = f"/music/api/v1/track/hls/{guid}/index.m3u8" if hls else "/music/api/v1/track/stream"
+    event_name = "play.playlist_forwarded" if hls else "play.local_forwarded"
+    body = b"#EXTM3U\n" if hls else b"local-audio"
+    media_type = "application/vnd.apple.mpegurl" if hls else "audio/mpeg"
     calls = []
 
     def official(req):
@@ -590,7 +596,7 @@ def test_native_local_play_history_resolves_metadata(tmp_path, metadata_availabl
                 "title": "真实歌名", "artists": [{"name": "歌手一"}, {"name": "歌手二"}],
             }}})
         return httpx.Response(
-            200, content=b"local-audio", headers={"content-type": "audio/mpeg"}
+            200, content=body, headers={"content-type": media_type}
         )
 
     oc = httpx.AsyncClient(
@@ -605,18 +611,20 @@ def test_native_local_play_history_resolves_metadata(tmp_path, metadata_availabl
     )
     with TestClient(app) as c:
         response = c.get(
-            "/music/api/v1/track/stream?guid=" + "a" * 32,
+            path,
+            params=None if hls else {"guid": guid},
             headers={"cookie": "private-cookie"},
         )
-        assert response.content == b"local-audio"
+        assert response.status_code == 200 and response.content == body
         deadline = monotonic() + 2
         while monotonic() < deadline:
-            if any(r["event"] == "play.local_forwarded" for r in read_events(tmp_path)):
+            if any(r["event"] == event_name for r in read_events(tmp_path)):
                 break
             sleep(0.01)
-    assert [r.url.path.rsplit("/", 1)[-1] for r in calls] == ["stream", "metadata"]
-    row = next(r for r in read_events(tmp_path) if r["event"] == "play.local_forwarded")
+    assert [r.url.path for r in calls] == [path, "/music/api/v1/track/metadata"]
+    row = next(r for r in read_events(tmp_path) if r["event"] == event_name)
     assert row["source"] == "official" and row["task"] == "a" * 32
+    assert row["mode"] == ("official_hls" if hls else "official")
     assert "private-cookie" not in str(row)
     if metadata_available:
         assert (row["title"], row["artist"]) == ("真实歌名", "歌手一、歌手二")
